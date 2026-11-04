@@ -6,7 +6,7 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build (ad hoc signed: no identity here)
+      - name: "Build (ad hoc signed: no identity here)"
         run: ./build.sh
       - run: bin/deskhand selftest
       - run: bin/deskhand help
