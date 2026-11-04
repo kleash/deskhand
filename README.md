@@ -12,12 +12,13 @@ MCP server, and ships with an agent skill that teaches its loop: look, act on el
 
 ```
 $ deskhand see TextEdit
-[w0/0/0~4c1e] AXTextArea "" @412,163 640x412
-[w0/1~9b02] AXButton/AXCloseButton "" @419,118 14x16
+[w0/0/0~85e4] AXTextArea "First Text View" @218,183 586x382
+[w0/1/0/0~a028] AXCheckBox/AXSegment "bold" @226,124 21x20
 …
-$ deskhand set-value TextEdit w0/0/0~4c1e "Hello"
+$ deskhand set-value TextEdit w0/0/0~85e4 "Hello"
 $ deskhand menu TextEdit "File>Save…"
-$ deskhand wait TextEdit "Save As:" && deskhand key return
+$ deskhand wait TextEdit "Save" --role AXButton
+[w0/9/0/11~7295] AXButton title="Save" id="OKButton" @605,391 81x26
 ```
 
 ## Install
@@ -71,7 +72,7 @@ How it behaves:
 
 [Peekaboo](https://github.com/openclaw/Peekaboo) does more: built-in AI agents, background input, Spaces and video
 capture. deskhand is the small alternative:
-- about 1,500 lines you can read in an afternoon
+- about 1,400 lines of Swift you can read in an afternoon
 - no AI, no network, no runtime dependencies
 - runs on macOS 13+ instead of 15+
 - installs in one command into Claude Code and Gemini CLI
