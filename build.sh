@@ -1,28 +1,32 @@
 #!/bin/bash
-# Builds the Mac GUI tools into bin/ (gitignored): the `ui` command and "Porter Screenshot.app".
-# Rebuilding the app changes its signature, so macOS asks for Screen Recording again; build once and keep it.
+# Builds bin/Deskhand.app (universal: arm64 + x86_64, macOS 13+) and bin/deskhand, a symlink to the binary inside it.
+# Signs with the Keychain's "Developer ID Application" identity when there is one (DESKHAND_SIGN_IDENTITY picks
+# another), else ad hoc. A stable identity keeps the Screen Recording grant across rebuilds; ad hoc loses it.
 set -euo pipefail
-cd "$(dirname "$0")/Sources"
-out=../bin
-mkdir -p "$out"
-swiftc -O -o "$out/ui" ui.swift
-app="$out/Porter Screenshot.app"
-if [[ ! -x $app/Contents/MacOS/screenshot || ${1:-} == --force ]]; then
-    rm -rf "$app"
-    mkdir -p "$app/Contents/MacOS"
-    swiftc -O -o "$app/Contents/MacOS/screenshot" screenshot.swift
-    cat >"$app/Contents/Info.plist" <<PLIST
+cd "$(dirname "$0")"
+app=bin/Deskhand.app
+rm -rf "$app" bin/deskhand
+mkdir -p "$app/Contents/MacOS" bin/.obj
+for arch in arm64 x86_64; do
+    swiftc -O -target $arch-apple-macos13.0 -module-name deskhand -o bin/.obj/deskhand-$arch Sources/*.swift
+done
+lipo -create -output "$app/Contents/MacOS/deskhand" bin/.obj/deskhand-arm64 bin/.obj/deskhand-x86_64
+version=$(sed -n 's/^let version = "\(.*\)"/\1/p' Sources/main.swift)
+cat >"$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>com.sa.porter.screenshot</string>
-<key>CFBundleName</key><string>Porter Screenshot</string>
-<key>CFBundleExecutable</key><string>screenshot</string>
+<key>CFBundleIdentifier</key><string>io.github.kleash.deskhand</string>
+<key>CFBundleName</key><string>Deskhand</string>
+<key>CFBundleExecutable</key><string>deskhand</string>
 <key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>CFBundleVersion</key><string>$version</string>
 <key>LSUIElement</key><true/>
-<key>LSMinimumSystemVersion</key><string>13.1</string>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict></plist>
 PLIST
-    codesign --force --sign - --identifier com.sa.porter.screenshot "$app"
-fi
-echo "Built $out/ui and $app"
+identity=${DESKHAND_SIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Developer ID Application: [^"]*\)".*/\1/p' | head -n 1)}
+codesign --force --options runtime --timestamp=none --sign "${identity:--}" "$app"
+ln -s Deskhand.app/Contents/MacOS/deskhand bin/deskhand
+echo "Built $app (${identity:-ad hoc}) and bin/deskhand"
