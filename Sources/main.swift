@@ -121,7 +121,7 @@ func help() -> String {
     }
     return """
     deskhand \(version): drive this Mac's GUI. Points are global screen points, top-left origin (a screenshot pixel is a point).
-    Element IDs (like w0/3/1) come from tree, find and see.
+    Element IDs (like w0/3/1~a3f9: a path plus a fingerprint) come from see, find and tree.
 
     \(lines.joined(separator: "\n"))
     deskhand mcp                                        serve the same commands over MCP (stdio)
