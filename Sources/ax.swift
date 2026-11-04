@@ -125,6 +125,7 @@ let textAttributes = [kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierA
 /// Items whose texts contain `query` (case-insensitive), exact matches first, otherwise in the given order.
 func ranked<T>(_ items: [(T, [String])], _ query: String) -> [T] {
     let q = query.lowercased()
+    if q.isEmpty { return items.map(\.0) } // role-only search: every element (Foundation's contains("") is false)
     var exact: [T] = [], partial: [T] = []
     for (item, texts) in items {
         let t = texts.map { $0.lowercased() }
@@ -449,6 +450,7 @@ let axTests: [(String, () throws -> Void)] = [
         let items: [(String, [String])] = [("a", ["Save As…"]), ("b", ["save"]), ("c", ["Other", "Autosave"]), ("d", ["nothing"]), ("e", ["", "SAVE"])]
         try check(ranked(items, "Save") == ["b", "e", "a", "c"], "ranked \(ranked(items, "Save"))")
         try check(ranked(items, "zzz").isEmpty, "no match")
+        try check(ranked(items, "").count == items.count, "empty query matches all")
         try check(roleMatches("AXButton", "button") && roleMatches("AXButton", "axbutton") && roleMatches("AXButton", nil)
                   && !roleMatches("AXButton", "AXCheckBox") && !roleMatches(nil, "AXButton"), "role filter")
     }),
