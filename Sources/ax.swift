@@ -65,8 +65,19 @@ func describe(_ e: AXUIElement) -> String {
 
 // MARK: IDs and walking
 
-/// "w0/3/1" -> [0, 3, 1]; nil when malformed.
+/// A short hash of what an element is (role and labels, not its value or place). IDs carry it ("w0/3/1~a3f9") so an ID
+/// that has gone stale and now points at a different element is refused instead of acting on the wrong thing.
+func fingerprint(_ e: AXUIElement) -> String {
+    var h: UInt32 = 2166136261
+    for a in [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute] {
+        for b in Array((str(e, a) ?? "").utf8) + [0] { h = (h ^ UInt32(b)) &* 16777619 }
+    }
+    return String(format: "%04x", h & 0xffff)
+}
+
+/// "w0/3/1" or "w0/3/1~a3f9" -> [0, 3, 1]; nil when malformed.
 func parseID(_ id: String) -> [Int]? {
+    let id = id.split(separator: "~", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
     guard id.hasPrefix("w") else { return nil }
     let parts = id.dropFirst().split(separator: "/", omittingEmptySubsequences: false).map { Int($0) ?? -1 }
     return parts.contains(where: { $0 < 0 }) ? nil : parts
@@ -80,6 +91,9 @@ func resolve(_ appName: String, _ id: String) throws -> AXUIElement {
         let kids = e.map(children) ?? windows(root)
         guard i < kids.count else { throw Fail("element \(id) no longer exists; run find or see again") }
         e = kids[i]
+    }
+    if let fp = id.split(separator: "~").dropFirst().first, fingerprint(e!) != fp {
+        throw Fail("element \(id) has changed (now \(describe(e!))); run find or see again")
     }
     return e!
 }
@@ -97,7 +111,7 @@ func walk(_ roots: [(id: String, el: AXUIElement)], limit: Int = 10_000, maxDept
         guard complete else { return }
         guard left > 0, Date() < deadline else { complete = false; return }
         left -= 1
-        visit(e, id, depth)
+        visit(e, id + "~" + fingerprint(e), depth)
         if depth < maxDepth { for (i, c) in children(e).enumerated() { go(c, "\(id)/\(i)", depth + 1) } }
     }
     for r in roots { go(r.el, r.id, 0) }
@@ -428,7 +442,7 @@ let axCommands: [Command] = [
 
 let axTests: [(String, () throws -> Void)] = [
     ("element IDs parse", {
-        try check(parseID("w0") == [0] && parseID("w2/3/10") == [2, 3, 10], "valid IDs")
+        try check(parseID("w0") == [0] && parseID("w2/3/10") == [2, 3, 10] && parseID("w2/3~0af1") == [2, 3], "valid IDs")
         for bad in ["", "w", "0/1", "w0/", "w0//1", "w-1", "wx/1", "w0/1a"] { try check(parseID(bad) == nil, "rejects \"\(bad)\"") }
     }),
     ("query ranking: exact first, case-insensitive substring, tree order kept", {
