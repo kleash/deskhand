@@ -196,13 +196,8 @@ let captureCommands: [Command] = [
         out("accessibility: \(ax ? "granted" : "missing") for \(host)")
         let sr = try runHelper(["--check"] + (request ? ["--request"] : []))
         out("screen recording: \(sr.code == 0 ? "granted" : "missing") for Deskhand.app (\(try appBundle().path))")
-        if !ax || sr.code != 0 || request {
-            out("""
-            to grant: System Settings > Privacy & Security > Accessibility (on macOS 27 maybe "Device Control and Data Access"): turn on \(host)
-                      System Settings > Privacy & Security > Screen Recording: turn on Deskhand
-                      then restart \(host)
-            """)
-        }
+        if !ax { out("to grant: System Settings > Privacy & Security > Accessibility (on macOS 27 maybe \"Device Control and Data Access\"): turn on \(host), then restart it") }
+        if sr.code != 0 { out("to grant: System Settings > Privacy & Security > Screen Recording: turn on Deskhand") }
     },
 ]
 
