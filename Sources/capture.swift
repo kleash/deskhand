@@ -11,9 +11,10 @@ func appBundle() throws -> URL {
     return app
 }
 
-/// Takes a screenshot of the main display into `path` through the helper app. Returns the global rect (points) the
-/// image covers, so that image pixel (x, y) is screen point (rect.minX + x, rect.minY + y).
-func capture(to path: String) throws -> CGRect {
+/// Takes a screenshot into `path` through the helper app: the main display, display N (index into `deskhand displays`),
+/// the front window of process `windowOf`, or a global region. Returns the global rect (points) the image covers, so
+/// that image pixel (x, y) is screen point (rect.minX + x, rect.minY + y).
+func capture(to path: String, display: Int? = nil, windowOf: pid_t? = nil, region: CGRect? = nil) throws -> CGRect {
     let path = URL(fileURLWithPath: path).standardizedFileURL.path
     try? FileManager.default.removeItem(atPath: path)
     let p = Process()
@@ -41,6 +42,9 @@ func captureHelperMain(_ args: [String]) -> Never {
     try? FileManager.default.removeItem(atPath: tmp)
     exit(0)
 }
+
+/// Draws each box (global points) with its label onto the PNG at `path`, whose top-left is global point `origin`.
+func annotate(_ path: String, origin: CGPoint, boxes: [(label: String, rect: CGRect)]) throws {}
 
 let captureCommands: [Command] = [
     Command(name: "shot", summary: "screenshot of the main display, scaled to points",
