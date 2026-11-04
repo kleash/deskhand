@@ -4,9 +4,10 @@ import AppKit
 
 func post(_ e: CGEvent?) { e?.post(tap: .cghidEventTap); usleep(15_000) }
 
-func mouse(_ type: CGEventType, _ p: CGPoint, _ button: CGMouseButton = .left, clicks: Int64 = 1) {
+func mouse(_ type: CGEventType, _ p: CGPoint, _ button: CGMouseButton = .left, clicks: Int64 = 1, flags: CGEventFlags = []) {
     let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: button)
     e?.setIntegerValueField(.mouseEventClickState, value: clicks)
+    if !flags.isEmpty { e?.flags = flags }
     post(e)
 }
 
@@ -22,42 +23,96 @@ func clickAt(_ p: CGPoint, _ kind: String) {
 
 let keyCodes: [String: CGKeyCode] = [
     "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9, "b": 11, "q": 12, "w": 13, "e": 14,
-    "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "equal": 24, "9": 25, "7": 26,
-    "minus": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "return": 36, "l": 37, "j": 38,
-    "'": 39, "k": 40, ";": 41, "\\": 42, "comma": 43, "/": 44, "slash": 44, "n": 45, "m": 46, "period": 47, ".": 47,
-    "tab": 48, "space": 49, "`": 50, "delete": 51, "esc": 53, "escape": 53, "f5": 96, "f3": 99, "f2": 120, "f1": 122,
-    "f4": 118, "f6": 97, "f7": 98, "f8": 100, "home": 115, "pageup": 116, "forwarddelete": 117, "end": 119,
-    "pagedown": 121, "left": 123, "right": 124, "down": 125, "up": 126, "enter": 76,
+    "r": 15, "y": 16, "t": 17, "1": 18, "2": 19, "3": 20, "4": 21, "6": 22, "5": 23, "equal": 24, "=": 24, "9": 25, "7": 26,
+    "minus": 27, "-": 27, "8": 28, "0": 29, "]": 30, "o": 31, "u": 32, "[": 33, "i": 34, "p": 35, "return": 36, "l": 37, "j": 38,
+    "'": 39, "k": 40, ";": 41, "\\": 42, "comma": 43, ",": 43, "/": 44, "slash": 44, "n": 45, "m": 46, "period": 47, ".": 47,
+    "tab": 48, "space": 49, "`": 50, "delete": 51, "backspace": 51, "esc": 53, "escape": 53, "capslock": 57,
+    "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101, "f10": 109,
+    "f11": 103, "f12": 111, "f13": 105, "f14": 107, "f15": 113, "f16": 106, "f17": 64, "f18": 79, "f19": 80, "f20": 90,
+    "help": 114, "home": 115, "pageup": 116, "pgup": 116, "forwarddelete": 117, "end": 119, "pagedown": 121, "pgdown": 121,
+    "left": 123, "right": 124, "down": 125, "up": 126, "enter": 76,
+    "kp0": 82, "kp1": 83, "kp2": 84, "kp3": 85, "kp4": 86, "kp5": 87, "kp6": 88, "kp7": 89, "kp8": 91, "kp9": 92,
+    "kpdecimal": 65, "kpmultiply": 67, "kpplus": 69, "kpclear": 71, "kpdivide": 75, "kpenter": 76, "kpminus": 78, "kpequal": 81,
 ]
 
-/// combo: e.g. cmd+shift+period, return, f5
-func pressCombo(_ combo: String) throws {
-    var parts = combo.lowercased().split(separator: "+").map(String.init)
-    guard let key = parts.popLast() else { throw Fail("key: empty combo") }
-    var flags = CGEventFlags()
-    for m in parts {
-        switch m {
-        case "cmd", "command": flags.insert(.maskCommand)
-        case "shift": flags.insert(.maskShift)
-        case "alt", "opt", "option": flags.insert(.maskAlternate)
-        case "ctrl", "control": flags.insert(.maskControl)
-        case "fn": flags.insert(.maskSecondaryFn)
-        default: throw Fail("key: unknown modifier \(m)")
-        }
-    }
-    guard let code = keyCodes[key] else { throw Fail("key: unknown key \(key)") }
-    for down in [true, false] {
-        let e = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)
-        e?.flags = flags
-        post(e)
+typealias Modifier = (code: CGKeyCode, flag: CGEventFlags)
+let modifierKeys: [String: Modifier] = [
+    "cmd": (55, .maskCommand), "command": (55, .maskCommand), "shift": (56, .maskShift), "alt": (58, .maskAlternate),
+    "opt": (58, .maskAlternate), "option": (58, .maskAlternate), "ctrl": (59, .maskControl), "control": (59, .maskControl),
+    "fn": (63, .maskSecondaryFn),
+]
+
+func parseModifiers(_ names: [String]) throws -> [Modifier] {
+    try names.map { m in
+        guard let k = modifierKeys[m.lowercased()] else { throw Fail("unknown modifier \(m) (cmd, shift, alt, ctrl, fn)") }
+        return k
     }
 }
 
-func typeText(_ s: String) {
+/// combo: e.g. cmd+shift+period, return, f5
+func parseCombo(_ combo: String) throws -> (key: CGKeyCode, mods: [Modifier]) {
+    var parts = combo.lowercased().split(separator: "+").map(String.init)
+    guard let key = parts.popLast() else { throw Fail("key: empty combo") }
+    let mods = try parseModifiers(parts)
+    guard let code = keyCodes[key] else { throw Fail("key: unknown key \(key)") }
+    return (code, mods)
+}
+
+// Modifiers go down and up as real key events (apps that read the live modifier state need them). No .maskNonCoalesced:
+// with it, a modifier key-up leaves the HID state stuck on that modifier.
+let keySource = CGEventSource(stateID: .hidSystemState)
+func postKey(_ code: CGKeyCode, _ down: Bool, _ flags: CGEventFlags) {
+    let e = CGEvent(keyboardEventSource: keySource, virtualKey: code, keyDown: down)
+    e?.flags = flags
+    post(e)
+}
+
+/// Presses (down) or releases the modifier keys themselves, as a person does around a shortcut.
+func holdModifiers(_ mods: [Modifier], _ down: Bool) {
+    var flags = down ? CGEventFlags() : CGEventFlags(mods.map(\.flag))
+    for m in down ? mods : mods.reversed() {
+        if down { flags.insert(m.flag) } else { flags.remove(m.flag) }
+        postKey(m.code, down, flags)
+    }
+}
+
+func pressCombo(_ combo: String) throws {
+    let (code, mods) = try parseCombo(combo)
+    let flags = CGEventFlags(mods.map(\.flag))
+    holdModifiers(mods, true)
+    postKey(code, true, flags)
+    postKey(code, false, flags)
+    holdModifiers(mods, false)
+}
+
+/// Splits text into Unicode-event chunks (at most 20 UTF-16 units, never splitting a character); a newline becomes
+/// "\n" and a tab "\t" on their own, so they can be sent as the Return and Tab keys.
+func typingChunks(_ s: String) -> [String] {
+    var out: [String] = [], cur = ""
     for ch in s {
-        let u = Array(String(ch).utf16)
+        if ch.isNewline || ch == "\t" {
+            if !cur.isEmpty { out.append(cur); cur = "" }
+            out.append(ch == "\t" ? "\t" : "\n")
+        } else {
+            if cur.utf16.count + String(ch).utf16.count > 20 { out.append(cur); cur = "" }
+            cur.append(ch)
+        }
+    }
+    if !cur.isEmpty { out.append(cur) }
+    return out
+}
+
+func typeText(_ s: String) {
+    for chunk in typingChunks(s) {
+        if chunk == "\n" || chunk == "\t" {
+            let code = keyCodes[chunk == "\n" ? "return" : "tab"]!
+            postKey(code, true, []); postKey(code, false, [])
+            continue
+        }
+        let u = Array(chunk.utf16)
         for down in [true, false] {
-            let e = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
+            let e = CGEvent(keyboardEventSource: keySource, virtualKey: 0, keyDown: down)
+            e?.flags = []
             e?.keyboardSetUnicodeString(stringLength: u.count, unicodeString: u)
             post(e)
         }
@@ -66,31 +121,84 @@ func typeText(_ s: String) {
 
 let inputCommands: [Command] = [
     Command(name: "key", summary: "press key combos in turn: cmd+n, cmd+shift+period, return, esc, tab, down, f5",
-            params: [Param("combo", .rest, "one or more combos")]) { a in
+            params: [Param("combo", .rest, "one or more combos: modifiers (cmd, shift, alt, ctrl, fn) and a key joined by +, e.g. cmd+shift+z, return, pgdown, f12, kp5")]) { a in
         guard !a.list("combo").isEmpty else { throw Fail("key: missing combo") }
         for c in a.list("combo") { try pressCombo(c) }
     },
-    Command(name: "type", summary: "type TEXT as Unicode (any keyboard layout)", params: [Param("text", .rest, "the text")]) { a in
+    Command(name: "type", summary: "type TEXT as Unicode (any keyboard layout); newline and tab are sent as Return and Tab",
+            params: [Param("text", .rest, "the text")]) { a in
         typeText(a.list("text").joined(separator: " "))
     },
-    Command(name: "scroll", summary: "scroll by DY lines (negative = down), optionally at X Y",
-            params: [Param("dy", .number, "lines; negative scrolls down"), Param("x", .number, optional: true, "screen x"),
-                     Param("y", .number, optional: true, "screen y")]) { a in
-        if let x = try a.optNum("x"), let y = try a.optNum("y") { mouse(.mouseMoved, CGPoint(x: x, y: y)) }
-        post(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: Int32(try a.num("dy")), wheel2: 0, wheel3: 0))
+    Command(name: "paste", summary: "paste TEXT through the clipboard (fast for long text), then restore the clipboard",
+            params: [Param("text", .rest, "the text")]) { a in
+        let pb = NSPasteboard.general
+        // shortcut: only the clipboard's plain text is restored (images, files, rich text are lost); save every item's types if that matters.
+        let saved = pb.string(forType: .string)
+        pb.clearContents()
+        pb.setString(a.list("text").joined(separator: " "), forType: .string)
+        try pressCombo("cmd+v")
+        usleep(300_000) // the app reads the pasteboard asynchronously after cmd+v
+        pb.clearContents()
+        if let saved { pb.setString(saved, forType: .string) }
     },
-    Command(name: "drag", summary: "press at X1 Y1, move, release at X2 Y2",
-            params: [Param("x1", .number, "from x"), Param("y1", .number, "from y"), Param("x2", .number, "to x"), Param("y2", .number, "to y")]) { a in
+    Command(name: "clipboard", summary: "get, set or clear the clipboard's text",
+            params: [Param("action", .choice(["get", "set", "clear"]), "get prints the text; set TEXT replaces it; clear empties it"),
+                     Param("text", .rest, optional: true, "the text for set")], ax: false) { a in
+        let pb = NSPasteboard.general
+        switch try a.str("action") {
+        case "get": out(pb.string(forType: .string) ?? "")
+        case "set":
+            guard a.has("text") else { throw Fail("clipboard set: missing TEXT") }
+            pb.clearContents(); pb.setString(a.list("text").joined(separator: " "), forType: .string)
+        default: pb.clearContents()
+        }
+    },
+    Command(name: "move", summary: "move the pointer to screen point X Y",
+            params: [Param("x", .number, "screen x in points"), Param("y", .number, "screen y in points")]) { a in
+        mouse(.mouseMoved, CGPoint(x: try a.num("x"), y: try a.num("y")))
+    },
+    Command(name: "scroll", summary: "scroll by DY lines (negative = down) and --dx columns (negative = right), optionally at X Y",
+            params: [Param("dy", .number, "lines; negative scrolls down"), Param("x", .number, optional: true, "screen x"),
+                     Param("y", .number, optional: true, "screen y"),
+                     Param("dx", .number, optional: true, named: true, "horizontal lines; negative scrolls right")]) { a in
+        if let x = try a.optNum("x"), let y = try a.optNum("y") { mouse(.mouseMoved, CGPoint(x: x, y: y)) }
+        post(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: Int32(try a.num("dy")),
+                     wheel2: Int32(try a.optNum("dx") ?? 0), wheel3: 0))
+    },
+    Command(name: "drag", summary: "press at X1 Y1, move, release at X2 Y2, optionally holding --modifiers",
+            params: [Param("x1", .number, "from x"), Param("y1", .number, "from y"), Param("x2", .number, "to x"), Param("y2", .number, "to y"),
+                     Param("modifiers", optional: true, named: true, "keys held during the drag, comma-separated: cmd,shift,alt,ctrl")]) { a in
         let p = CGPoint(x: try a.num("x1"), y: try a.num("y1")), q = CGPoint(x: try a.num("x2"), y: try a.num("y2"))
-        mouse(.mouseMoved, p); mouse(.leftMouseDown, p)
+        let mods = try parseModifiers(a.opt("modifiers")?.split(separator: ",").map(String.init) ?? [])
+        let flags = CGEventFlags(mods.map(\.flag))
+        holdModifiers(mods, true)
+        defer { holdModifiers(mods, false) }
+        mouse(.mouseMoved, p); mouse(.leftMouseDown, p, flags: flags)
         for i in 1...20 {
             let t = Double(i) / 20
-            mouse(.leftMouseDragged, CGPoint(x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t)); usleep(20_000)
+            mouse(.leftMouseDragged, CGPoint(x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t), flags: flags); usleep(20_000)
         }
-        usleep(300_000); mouse(.leftMouseUp, q)
+        usleep(300_000); mouse(.leftMouseUp, q, flags: flags)
     },
 ]
 
 let inputTests: [(String, () throws -> Void)] = [
     ("unknown key rejected", { try check((try? pressCombo("cmd+nosuchkey")) == nil, "unknown key") }),
+    ("key aliases", {
+        for (a, b) in [("backspace", "delete"), ("pgup", "pageup"), ("pgdown", "pagedown"), ("=", "equal"), ("-", "minus")] {
+            try check(keyCodes[a] != nil && keyCodes[a] == keyCodes[b], "\(a) = \(b)")
+        }
+        for n in 1...20 { try check(keyCodes["f\(n)"] != nil, "f\(n)") }
+    }),
+    ("combo parsing", {
+        let (k, m) = try parseCombo("Cmd+Shift+=")
+        try check(k == 24 && m.map(\.code) == [55, 56], "cmd+shift+=")
+        try check(try parseCombo("cmd+-").key == 27, "cmd+-")
+        try check((try? parseCombo("hyper+a")) == nil, "unknown modifier")
+    }),
+    ("typing chunks", {
+        try check(typingChunks("a\tb\r\nc\n") == ["a", "\t", "b", "\n", "c", "\n"], "\(typingChunks("a\tb\r\nc\n"))")
+        try check(typingChunks(String(repeating: "x", count: 25)).map(\.count) == [20, 5], "20-unit chunks")
+        try check(typingChunks(String(repeating: "x", count: 19) + "😀").map(\.count) == [19, 1], "no split surrogate pair")
+    }),
 ]
