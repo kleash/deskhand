@@ -1,0 +1,10 @@
+{
+  "name": "deskhand",
+  "version": "@VERSION@",
+  "description": "Drive this Mac's GUI: screenshots, the accessibility tree, clicks, keys, text, menus, apps and windows (CLI and MCP server)",
+  "author": { "name": "Shubham Aggarwal", "url": "https://github.com/kleash" },
+  "homepage": "https://github.com/kleash/deskhand",
+  "repository": "https://github.com/kleash/deskhand",
+  "license": "Apache-2.0",
+  "keywords": ["macos", "gui", "automation", "accessibility", "screenshot", "mcp"]
+}

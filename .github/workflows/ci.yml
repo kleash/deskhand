@@ -1,0 +1,28 @@
+name: CI
+on: [push, pull_request]
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (ad hoc signed: no identity here)
+        run: ./build.sh
+      - run: bin/deskhand selftest
+      - run: bin/deskhand help
+      - name: MCP smoke test
+        run: |
+          printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+            '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' \
+            | bin/deskhand mcp > mcp.jsonl
+          cat mcp.jsonl
+          jq -se 'length == 2
+            and .[0].id == 1 and .[0].result.protocolVersion == "2025-06-18" and .[0].result.serverInfo.name == "deskhand"
+            and .[1].id == 2 and (.[1].result.tools | length) > 0
+            and all(.[1].result.tools[]; .inputSchema.type == "object")' mcp.jsonl
+      - name: shellcheck
+        run: |
+          command -v shellcheck || brew install shellcheck
+          shellcheck scripts/*.sh build.sh packaging/bin/deskhand

@@ -1,0 +1,8 @@
+{
+  "name": "deskhand",
+  "version": "@VERSION@",
+  "description": "Drive this Mac's GUI: screenshots, the accessibility tree, clicks, keys, text, menus, apps and windows",
+  "mcpServers": {
+    "deskhand": { "command": "${extensionPath}${/}bin${/}deskhand", "args": ["mcp"] }
+  }
+}

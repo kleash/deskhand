@@ -1,0 +1,5 @@
+{
+  "mcpServers": {
+    "deskhand": { "command": "${CLAUDE_PLUGIN_ROOT}/bin/deskhand", "args": ["mcp"] }
+  }
+}

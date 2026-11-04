@@ -1,0 +1,16 @@
+{
+  "name": "deskhand",
+  "description": "deskhand: lets AI agents drive the Mac's GUI (CLI and MCP server)",
+  "owner": { "name": "Shubham Aggarwal" },
+  "plugins": [
+    {
+      "name": "deskhand",
+      "description": "Drive this Mac's GUI: screenshots, the accessibility tree, clicks, keys, text, menus, apps and windows",
+      "source": {
+        "source": "archive",
+        "url": "https://github.com/kleash/deskhand/releases/download/v0.1.0/deskhand-0.1.0.zip",
+        "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+      }
+    }
+  ]
+}

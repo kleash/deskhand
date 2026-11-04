@@ -1,0 +1,3 @@
+#!/bin/sh
+# A wrapper, not a symlink: archive extractors may drop symlinks. The binary finds Deskhand.app from its own path.
+exec "$(dirname "$0")/../Deskhand.app/Contents/MacOS/deskhand" "$@"
