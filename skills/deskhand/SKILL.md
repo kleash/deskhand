@@ -36,7 +36,10 @@ taking over the mouse and keyboard.
 - To open a Terminal in a folder: `open -a Terminal <folder>` in a shell, then `app activate Terminal`,
   `type "the command"`, `key return`.
 - Permissions: `permissions` says what is missing. Accessibility belongs to the app that runs deskhand (the
-  terminal, or the agent's app); Screen Recording to "Deskhand". Granting them is the person's call.
+  terminal, or the agent's app); Screen Recording to "Deskhand". macOS may also ask from time to time whether
+  "Deskhand" may "bypass the system private window picker". Granting any of these is the person's call.
+- `shot --app` and `see --path` capture only a window that is on screen: `app activate APP` first if it is hidden,
+  minimised or off-stage in Stage Manager.
 
 ## Safety
 

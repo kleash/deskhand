@@ -39,14 +39,22 @@ func runHelper(_ args: [String]) throws -> (code: Int32, message: String) {
     return (code, String(last[last.index(after: sp)...]))
 }
 
-/// The frontmost on-screen, normal-layer window of `pid`: its CGWindowID and global top-left bounds. Needs no permission.
+/// The on-screen, normal-layer window of `pid` that is its AX main window (apps like Finder own other small windows),
+/// else its largest: its CGWindowID and global top-left bounds.
 func frontWindow(_ pid: pid_t) -> (id: CGWindowID, bounds: CGRect)? {
     let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-    for w in list where (w[kCGWindowOwnerPID as String] as? pid_t) == pid && (w[kCGWindowLayer as String] as? Int) == 0 {
-        if let id = w[kCGWindowNumber as String] as? CGWindowID, let b = w[kCGWindowBounds as String] as? NSDictionary,
-           let r = CGRect(dictionaryRepresentation: b), r.width > 1, r.height > 1 { return (id, r) }
+    let mine = list.compactMap { w -> (id: CGWindowID, bounds: CGRect)? in
+        guard (w[kCGWindowOwnerPID as String] as? pid_t) == pid, (w[kCGWindowLayer as String] as? Int) == 0,
+              let id = w[kCGWindowNumber as String] as? CGWindowID, let b = w[kCGWindowBounds as String] as? NSDictionary,
+              let r = CGRect(dictionaryRepresentation: b), r.width > 1, r.height > 1 else { return nil }
+        return (id, r)
     }
-    return nil
+    let root = AXUIElementCreateApplication(pid)
+    let mainWindow = attr(root, kAXMainWindowAttribute).flatMap { CFGetTypeID($0) == AXUIElementGetTypeID() ? ($0 as! AXUIElement) : nil }
+    let main = (mainWindow ?? windows(root).first).flatMap(frame)
+    // A main window that isn't on screen (Stage Manager strip, another Space) must not fall back to some thumbnail.
+    if let main { return mine.first { $0.bounds.integral == main.integral } }
+    return mine.max { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height }
 }
 
 /// Takes a screenshot into `path` through the helper app: the main display, display N (index into `deskhand displays`),
@@ -56,7 +64,7 @@ func capture(to path: String, display: Int? = nil, windowOf: pid_t? = nil, regio
     let path = URL(fileURLWithPath: path).standardizedFileURL.path
     let rect: CGRect, flags: [String]
     if let pid = windowOf {
-        guard let w = frontWindow(pid) else { throw Fail("no on-screen window for \(NSRunningApplication(processIdentifier: pid)?.localizedName ?? "pid \(pid)") (minimised, hidden, or on another Space?)") }
+        guard let w = frontWindow(pid) else { throw Fail("no on-screen window for \(NSRunningApplication(processIdentifier: pid)?.localizedName ?? "pid \(pid)") (minimised, hidden, off-stage in Stage Manager or on another Space? app activate it first)") }
         (rect, flags) = (w.bounds, ["-o", "-l", String(w.id)])
     } else if let r = region {
         guard r.width >= 1, r.height >= 1 else { throw Fail("region must be at least 1x1") }

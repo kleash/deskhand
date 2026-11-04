@@ -45,7 +45,8 @@ and `bin/deskhand`. Point your MCP client at `bin/deskhand` with the argument `m
 Run `deskhand permissions` to see what is missing; `deskhand permissions --request` brings up the system prompts.
 - **Accessibility** (called *Device Control and Data Access* on macOS 27): needed by the app that runs deskhand, such
   as Terminal, iTerm, VS Code or the agent's own app.
-- **Screen Recording**: needed only by **Deskhand**. Screenshots are taken by the small `Deskhand.app` that ships with
+- **Screen Recording**: needed only by **Deskhand**. macOS 15 and later also ask now and then whether "Deskhand" may
+  "bypass the system private window picker": answer **Allow**. Screenshots are taken by the small `Deskhand.app` that ships with
   the binary, so your terminal never needs Screen Recording.
 
 ## Commands
