@@ -8,8 +8,8 @@
       "description": "Drive this Mac's GUI: screenshots, the accessibility tree, clicks, keys, text, menus, apps and windows",
       "source": {
         "source": "archive",
-        "url": "https://github.com/kleash/deskhand/releases/download/v0.1.0/deskhand-0.1.0.zip",
-        "sha256": "ac4536f312995928226afb4ebb0559b6afd9ff6db467ecc4894e5e083c58c6bc"
+        "url": "https://github.com/kleash/deskhand/releases/download/v0.2.0/deskhand-0.2.0.zip",
+        "sha256": "f5f0b31923cede3f49df81e8b7cc8ab8a098dd10cf7d83c41e6f7aeb87ab1866"
       }
     }
   ]
