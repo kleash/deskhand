@@ -2,6 +2,7 @@
 // Screen Recording. `deskhand shot` runs `open -W -n -g Deskhand.app --args --capture OUT ...`; the app process
 // lands in captureHelperMain.
 import AppKit
+import Vision
 
 /// The Deskhand.app this binary lives in (Contents/MacOS/deskhand), however it was invoked (PATH, symlink, wrapper).
 func appBundle() throws -> URL {
@@ -59,8 +60,8 @@ func frontWindow(_ pid: pid_t) -> (id: CGWindowID, bounds: CGRect)? {
 
 /// Takes a screenshot into `path` through the helper app: the main display, display N (index into `deskhand displays`),
 /// the front window of process `windowOf`, or a global region. Returns the global rect (points) the image covers, so
-/// that image pixel (x, y) is screen point (rect.minX + x, rect.minY + y).
-func capture(to path: String, display: Int? = nil, windowOf: pid_t? = nil, region: CGRect? = nil) throws -> CGRect {
+/// that image pixel (x, y) is screen point (rect.minX + x, rect.minY + y). `full` keeps the display's pixels (no scaling).
+func capture(to path: String, display: Int? = nil, windowOf: pid_t? = nil, region: CGRect? = nil, full: Bool = false) throws -> CGRect {
     let path = URL(fileURLWithPath: path).standardizedFileURL.path
     let rect: CGRect, flags: [String]
     if let pid = windowOf {
@@ -81,7 +82,7 @@ func capture(to path: String, display: Int? = nil, windowOf: pid_t? = nil, regio
         (rect, flags) = (topLeft(screens[n].frame), ["-D", String(i + 1)])
     }
     try? FileManager.default.removeItem(atPath: path)
-    let r = try runHelper([path, String(Int(rect.width.rounded()))] + flags)
+    let r = try runHelper([path, full ? "0" : String(Int(rect.width.rounded()))] + flags)
     switch r.code {
     case 0: return rect
     case 3: throw Fail(String(format: screenRecordingMessage, try appBundle().path))
@@ -89,7 +90,7 @@ func capture(to path: String, display: Int? = nil, windowOf: pid_t? = nil, regio
     }
 }
 
-/// Runs inside Deskhand.app. argv: OUT WIDTH SCREENCAPTURE-FLAGS..., or --check [--request]. Reports "CODE message" on
+/// Runs inside Deskhand.app. argv: OUT WIDTH (0: unscaled) SCREENCAPTURE-FLAGS..., or --check [--request]. Reports "CODE message" on
 /// stderr (see runHelper) and exits with CODE: 0 ok, 2 bad args, 3 no Screen Recording, 4 capture failed.
 func captureHelperMain(_ args: [String]) -> Never {
     func done(_ code: Int32, _ msg: String = "ok") -> Never {
@@ -100,7 +101,7 @@ func captureHelperMain(_ args: [String]) -> Never {
         if args.contains("--request") { CGRequestScreenCaptureAccess() }
         done(CGPreflightScreenCaptureAccess() ? 0 : 3, "screen recording")
     }
-    guard args.count >= 2, let width = Int(args[1]), width > 0 else { done(2, "usage: --capture OUT WIDTH FLAGS...") }
+    guard args.count >= 2, let width = Int(args[1]), width >= 0 else { done(2, "usage: --capture OUT WIDTH FLAGS...") }
     if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess(); done(3, "no Screen Recording") }
     let out = args[0], tmp = out + ".full.png"
     func run(_ tool: String, _ a: [String]) -> String {
@@ -114,7 +115,9 @@ func captureHelperMain(_ args: [String]) -> Never {
         return p.terminationStatus == 0 ? "" : said.trimmingCharacters(in: .whitespacesAndNewlines)
     }
     var why = run("/usr/sbin/screencapture", ["-x", "-t", "png"] + args.dropFirst(2) + [tmp])
-    if why.isEmpty, FileManager.default.fileExists(atPath: tmp) {
+    if why.isEmpty, FileManager.default.fileExists(atPath: tmp), width == 0 {
+        do { try FileManager.default.moveItem(atPath: tmp, toPath: out) } catch { why = "\(error)" }
+    } else if why.isEmpty, FileManager.default.fileExists(atPath: tmp) {
         why = run("/usr/bin/sips", ["--resampleWidth", String(width), tmp, "--out", out])
     } else if why.isEmpty { why = "screencapture wrote no image (\(args.dropFirst(2).joined(separator: " ")))" }
     try? FileManager.default.removeItem(atPath: tmp)
@@ -168,25 +171,55 @@ func hostApp() -> NSRunningApplication? {
     return nil
 }
 
+func screenLocked() -> Bool { (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true }
+
 func int(_ r: CGRect) -> String { "\(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))x\(Int(r.height))" }
+
+/// shot's and ocr's target options: one of a display, an app's front window or a region.
+let targetParams = [Param("display", .number, optional: true, named: true, "display index from deskhand displays"),
+                    Param("app", optional: true, named: true, "app name, bundle ID or PID: its front window"),
+                    Param("region", optional: true, named: true, "global rect X,Y,W,H in points")]
+func captureTarget(_ a: Args, _ cmd: String) throws -> (display: Int?, windowOf: pid_t?, region: CGRect?) {
+    guard [a.has("display"), a.has("app"), a.has("region")].filter({ $0 }).count <= 1 else { throw Fail("\(cmd): give one of --display, --app, --region") }
+    var region: CGRect?
+    if let s = a.opt("region") {
+        let v = s.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+        guard v.count == 4 else { throw Fail("\(cmd) --region: X,Y,W,H expected, got \"\(s)\"") }
+        region = CGRect(x: v[0], y: v[1], width: v[2], height: v[3])
+    }
+    return (try a.optNum("display").map { Int($0) }, try a.opt("app").map { try app($0).processIdentifier }, region)
+}
+
+/// Vision's normalized, bottom-left box to global top-left points, for an image that covers `rect`.
+func ocrRect(_ b: CGRect, in rect: CGRect) -> CGRect {
+    CGRect(x: rect.minX + b.minX * rect.width, y: rect.minY + (1 - b.maxY) * rect.height, width: b.width * rect.width, height: b.height * rect.height)
+}
 
 let captureCommands: [Command] = [
     Command(name: "shot", summary: "screenshot of a display (default the main one), an app's front window or a region, scaled to points",
-            params: [Param("path", "PNG to write"), Param("display", .number, optional: true, named: true, "display index from deskhand displays"),
-                     Param("app", optional: true, named: true, "app name, bundle ID or PID: its front window"),
-                     Param("region", optional: true, named: true, "global rect X,Y,W,H in points")], ax: false) { a in
-        guard [a.has("display"), a.has("app"), a.has("region")].filter({ $0 }).count <= 1 else { throw Fail("shot: give one of --display, --app, --region") }
-        var region: CGRect?
-        if let s = a.opt("region") {
-            let v = s.split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
-            guard v.count == 4 else { throw Fail("shot --region: X,Y,W,H expected, got \"\(s)\"") }
-            region = CGRect(x: v[0], y: v[1], width: v[2], height: v[3])
-        }
-        let path = URL(fileURLWithPath: try a.str("path")).standardizedFileURL.path
-        let rect = try capture(to: path, display: try a.optNum("display").map { Int($0) },
-                               windowOf: try a.opt("app").map { try app($0).processIdentifier }, region: region)
+            params: [Param("path", "PNG to write")] + targetParams, ax: false) { a in
+        let t = try captureTarget(a, "shot"), path = URL(fileURLWithPath: try a.str("path")).standardizedFileURL.path
+        let rect = try capture(to: path, display: t.display, windowOf: t.windowOf, region: t.region)
         outImage(path)
         out("covers \(int(rect)) (image pixel + origin = screen point)")
+    },
+    Command(name: "ocr", summary: "text on screen read by Vision (for windows with no elements): \"text\" @x,y wxh in screen points, top to bottom",
+            params: [Param("query", optional: true, "only lines containing this, case-insensitive")] + targetParams, ax: false) { a in
+        let t = try captureTarget(a, "ocr"), path = NSTemporaryDirectory() + "deskhand-ocr-\(getpid()).png"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        // Full resolution: small UI text is misread on the points-scaled image.
+        let covers = try capture(to: path, display: t.display, windowOf: t.windowOf, region: t.region, full: true)
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        try VNImageRequestHandler(url: URL(fileURLWithPath: path)).perform([request])
+        let q = a.opt("query").flatMap { $0.isEmpty ? nil : $0 } // "" means every line (Foundation's contains("") is false)
+        let lines = (request.results ?? []).compactMap { o -> (text: String, rect: CGRect)? in
+            guard let c = o.topCandidates(1).first, c.confidence >= 0.3, q.map({ c.string.localizedCaseInsensitiveContains($0) }) ?? true else { return nil }
+            return (c.string, ocrRect(o.boundingBox, in: covers))
+        }.sorted { ($0.rect.minY, $0.rect.minX) < ($1.rect.minY, $1.rect.minX) }
+        for l in lines.prefix(150) { out("\"\(l.text)\" " + rect(l.rect)) }
+        if lines.count > 150 { out("… \(lines.count - 150) more: narrow with QUERY or --region") }
+        if lines.isEmpty { out("no text found") }
     },
     Command(name: "displays", summary: "displays: index, ID, frame and visible frame (global top-left points), scale",
             params: [], ax: false) { _ in
@@ -204,6 +237,7 @@ let captureCommands: [Command] = [
         out("accessibility: \(ax ? "granted" : "missing") for \(host)")
         let sr = try runHelper(["--check"] + (request ? ["--request"] : []))
         out("screen recording: \(sr.code == 0 ? "granted" : "missing") for Deskhand.app (\(try appBundle().path))")
+        out("screen: " + (screenLocked() ? "locked (deskhand can't act on or unlock a locked screen; someone must unlock it)" : "unlocked"))
         if !ax { out("to grant: System Settings > Privacy & Security > Accessibility (on macOS 27 maybe \"Device Control and Data Access\"): turn on \(host), then restart it") }
         if sr.code != 0 { out("to grant: System Settings > Privacy & Security > Screen Recording: turn on Deskhand") }
     },
@@ -214,6 +248,9 @@ let captureTests: [(String, () throws -> Void)] = [
         try check(topLeft(CGRect(x: 0, y: 0, width: 1728, height: 1117), mainHeight: 1117) == CGRect(x: 0, y: 0, width: 1728, height: 1117), "main")
         // a 1080-high display above the main one: its top is 1080 points above the main display's top
         try check(topLeft(CGRect(x: 100, y: 1117, width: 1920, height: 1080), mainHeight: 1117) == CGRect(x: 100, y: -1080, width: 1920, height: 1080), "above")
+    }),
+    ("OCR box to screen points", {
+        try check(ocrRect(CGRect(x: 0, y: 0, width: 1, height: 0.5), in: CGRect(x: 100, y: 200, width: 400, height: 300)) == CGRect(x: 100, y: 350, width: 400, height: 150), "bottom half")
     }),
     ("annotate draws box edges", {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("deskhand-selftest-\(getpid())")

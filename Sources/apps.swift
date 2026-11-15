@@ -52,8 +52,9 @@ let appCommands: [Command] = [
                 guard AXIsProcessTrusted() else { throw Fail(axMessage) }
                 let el = AXUIElementCreateApplication(pid)
                 AXUIElementSetMessagingTimeout(el, 1)
-                guard waitFor(try a.optNum("timeout") ?? 15, { !windows(el).isEmpty }) else {
-                    throw Fail("launch: \(name) is running (pid \(pid)) but has no window yet")
+                let (timeout, note) = waitLimit(try a.optNum("timeout") ?? 15)
+                guard waitFor(timeout, { !windows(el).isEmpty }) else {
+                    throw Fail("launch: \(name) is running (pid \(pid)) but has no window yet\(note)")
                 }
             }
             out(String(pid))

@@ -13,7 +13,22 @@ func app(_ name: String) throws -> NSRunningApplication {
     throw Fail("no running app named \(name)")
 }
 
-func appElement(_ name: String) throws -> AXUIElement { axApp(try app(name).processIdentifier, timeout: 3) }
+/// The app's AX element. A bare PID works for any process, apps or not (UserNotificationCenter's alerts).
+func appElement(_ name: String) throws -> AXUIElement {
+    if let pid = pid_t(name), (try? app(name)) == nil, kill(pid, 0) == 0 || errno == EPERM { return axApp(pid, timeout: 3) }
+    let a = try app(name), e = axApp(a.processIdentifier, timeout: 3)
+    if pid_t(name) == nil { exposeWebContent(e, a) }
+    return e
+}
+/// Chromium and Electron build the page's accessibility tree only for an assistive client, so say we are one.
+func exposeWebContent(_ e: AXUIElement, _ a: NSRunningApplication) {
+    if AXUIElementSetAttributeValue(e, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success { return } // Electron
+    guard let b = a.bundleURL, isChromium((try? FileManager.default.contentsOfDirectory(atPath: b.path + "/Contents/Frameworks")) ?? []),
+          attr(e, "AXEnhancedUserInterface") as? Bool != true else { return }
+    AXUIElementSetAttributeValue(e, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) // returns an error but works
+    usleep(1_000_000) // the page's tree takes a moment to appear
+}
+func isChromium(_ frameworks: [String]) -> Bool { frameworks.contains { $0.hasSuffix(" Framework.framework") } }
 func axApp(_ pid: pid_t, timeout: Float) -> AXUIElement {
     let e = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(e, timeout) // an app that hangs must not hang the agent
@@ -85,17 +100,22 @@ func parseID(_ id: String) -> [Int]? {
 
 func resolve(_ appName: String, _ id: String) throws -> AXUIElement {
     guard let path = parseID(id) else { throw Fail("bad element ID \"\(id)\": expected w<window>/<child>/..., like w0/3/1") }
-    let root = try appElement(appName)
-    var e: AXUIElement?
-    for i in path {
-        let kids = e.map(children) ?? windows(root)
-        guard i < kids.count else { throw Fail("element \(id) no longer exists; run find or see again") }
-        e = kids[i]
+    let ws = windows(try appElement(appName)), fp = id.split(separator: "~").dropFirst().first.map(String.init)
+    func follow(_ w: Int) -> AXUIElement? {
+        var e = ws.indices.contains(w) ? ws[w] : nil
+        for i in path.dropFirst() {
+            guard let kids = e.map(children), i < kids.count else { return nil }
+            e = kids[i]
+        }
+        return e
     }
-    if let fp = id.split(separator: "~").dropFirst().first, fingerprint(e!) != fp {
-        throw Fail("element \(id) has changed (now \(describe(e!))); run find or see again")
-    }
-    return e!
+    let e = follow(path[0])
+    // A transient window (a dialog, a "Suggested" list) can take w0 and push the document to w1.
+    if let fp, e.map(fingerprint) != fp, ws.indices.contains(path[0]), str(ws[path[0]], kAXSubroleAttribute) != "AXStandardWindow",
+       let moved = follow(path[0] + 1), fingerprint(moved) == fp { return moved }
+    guard let e else { throw Fail("element \(id) no longer exists; run find or see again") }
+    if let fp, fingerprint(e) != fp { throw Fail("element \(id) has changed (now \(describe(e))); run find or see again") }
+    return e
 }
 
 func windowRoots(_ root: AXUIElement) -> [(id: String, el: AXUIElement)] { windows(root).enumerated().map { ("w\($0.offset)", $0.element) } }
@@ -141,13 +161,23 @@ func roleMatches(_ role: String?, _ want: String?) -> Bool {
     return r == w || r == "ax" + w
 }
 
-func matches(_ appName: String, _ query: String, role: String?) throws -> (hits: [(id: String, el: AXUIElement)], complete: Bool) {
+/// The texts a query is matched against. With `valueExact` (press, click) a value counts only when it equals the query,
+/// so a document whose text contains "save" is not taken for the Save button.
+func queryTexts(_ texts: [(attr: String, text: String)], _ query: String, valueExact: Bool) -> [String] {
+    texts.filter { !valueExact || $0.attr != kAXValueAttribute || $0.text.caseInsensitiveCompare(query) == .orderedSame }.map(\.text)
+}
+
+func matches(_ appName: String, _ query: String, role: String?, valueExact: Bool = false) throws -> (hits: [(id: String, el: AXUIElement)], complete: Bool) {
     var items: [((id: String, el: AXUIElement), [String])] = []
     let complete = walk(windowRoots(try appElement(appName))) { e, id, _ in
         guard roleMatches(str(e, kAXRoleAttribute), role) else { return }
-        items.append(((id, e), textAttributes.compactMap { str(e, $0) }))
+        items.append(((id, e), queryTexts(textAttributes.compactMap { a in str(e, a).map { (a, $0) } }, query, valueExact: valueExact)))
     }
     return (ranked(items, query), complete)
+}
+
+func noWindow(_ name: String) -> String {
+    "\(name) has no window on this Space: app activate \(name) switches to it (window restore \(name) if it is minimized)"
 }
 
 let cutShort = "search stopped at 10000 elements or 5 s; narrow it with --role, or use an ID from see"
@@ -158,9 +188,9 @@ func target(_ a: Args, query key: String) throws -> (id: String, el: AXUIElement
     if let id = a.opt("on") { return (id, try resolve(appName, id)) }
     guard let q = a.opt(key) else { throw Fail("give --on ID or a query") }
     let n = Int(try a.optNum("n") ?? 1)
-    let (hits, complete) = try matches(appName, q, role: a.opt("role"))
+    let (hits, complete) = try matches(appName, q, role: a.opt("role"), valueExact: true)
     guard n >= 1, n <= hits.count else {
-        throw Fail("\(hits.count) element(s) match \"\(q)\"\(a.opt("role").map { " with role \($0)" } ?? "")" + (complete ? "" : "; " + cutShort))
+        throw Fail((windows(try appElement(appName)).isEmpty ? noWindow(appName) + "; " : "") + "\(hits.count) element(s) match \"\(q)\"\(a.opt("role").map { " with role \($0)" } ?? "")" + (complete ? "" : "; " + cutShort))
     }
     return hits[n - 1]
 }
@@ -175,18 +205,30 @@ func axPress(_ e: AXUIElement) throws {
 /// Clicks the center of the element's frame after bringing its app and window forward. Refuses when another app's
 /// window still covers that point, so a click never lands somewhere unintended.
 func clickCenter(_ e: AXUIElement, _ kind: String) throws -> CGPoint {
-    guard let f = frame(e), f.width > 0, f.height > 0 else { throw Fail("no frame to click on \(describe(e))") }
+    let win = element(e, kAXWindowAttribute)
+    // The visible part: inside its nearest scroll area, else its window (not the toolbar); a scrolled text area's
+    // frame runs far past both, even off screen.
+    var clip = win, up = e
+    for _ in 0..<60 {
+        guard let p = element(up, kAXParentAttribute) else { break }
+        if str(p, kAXRoleAttribute) == "AXScrollArea" { clip = p; break }
+        up = p
+    }
+    guard let f = frame(e).map({ ef in clip.flatMap(frame).map(ef.intersection) ?? ef }), f.width > 0, f.height > 0 else {
+        throw Fail("no frame to click on \(describe(e))")
+    }
     var pid: pid_t = 0
     AXUIElementGetPid(e, &pid)
     if let a = NSRunningApplication(processIdentifier: pid), !a.isActive { a.activate(options: []) }
-    if let w = element(e, kAXWindowAttribute) { AXUIElementPerformAction(w, kAXRaiseAction as CFString) }
+    if let win { AXUIElementPerformAction(win, kAXRaiseAction as CFString) }
     usleep(200_000)
     let p = CGPoint(x: f.midX, y: f.midY)
-    // The front normal-level window under the point; AX hit-testing is unreliable here (it fails for some apps).
-    // shortcut: floating panels (layer > 0) are not checked; add them if clicks land on palettes.
+    // The front window under the point below the main menu level (floating panels and system prompts count), or an
+    // open pop-up menu (layer 101); AX hit-testing is unreliable here (it fails for some apps).
     let wins = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     let top = wins.first { w in
-        (w[kCGWindowLayer as String] as? Int) == 0 && (w[kCGWindowAlpha as String] as? Double ?? 1) > 0
+        let l = w[kCGWindowLayer as String] as? Int ?? -1
+        return ((0..<24).contains(l) || l == 101) && (w[kCGWindowAlpha as String] as? Double ?? 1) > 0
             && (CGRect(dictionaryRepresentation: w[kCGWindowBounds as String] as! CFDictionary)?.contains(p) ?? false)
     }
     let topPid = top?[kCGWindowOwnerPID as String] as? pid_t
@@ -221,7 +263,57 @@ func listOrClick(_ items: [(label: String, el: AXUIElement)], _ a: Args) throws 
 // MARK: see
 
 let actionableRoles: Set<String> = ["AXButton", "AXTextField", "AXTextArea", "AXComboBox", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
-                                    "AXMenuButton", "AXLink", "AXTab", "AXSlider", "AXRow", "AXCell"]
+                                    "AXMenuButton", "AXLink", "AXTab", "AXSlider", "AXRow", "AXCell", "AXMenuItem"]
+
+/// see's line for an actionable element with a frame inside `bounds`, and that frame; nil for anything else.
+func seeLine(_ e: AXUIElement, _ id: String, within bounds: CGRect?) -> (text: String, frame: CGRect)? {
+    guard let role = str(e, kAXRoleAttribute), actionableRoles.contains(role), let f = frame(e), f.width > 0, f.height > 0,
+          role == "AXMenuItem" || bounds?.intersects(f) ?? true else { return nil } // an open menu may hang past its window
+    let text = label(e)
+    if text == nil, role == "AXRow" || role == "AXCell" { return nil }
+    // Separators: no title or description (label() would fall back to an identifier like "_NS:314").
+    if role == "AXMenuItem", str(e, kAXTitleAttribute) == nil, str(e, kAXDescriptionAttribute) == nil { return nil }
+    return ("[\(id)] \(role)\(str(e, kAXSubroleAttribute).map { "/" + $0 } ?? "") \"\((text ?? "").replacingOccurrences(of: "\n", with: "⏎").prefix(60))\" " + rect(f), f)
+}
+
+// MARK: dialogs
+
+/// Dialog windows on screen, whichever process owns them: system prompts belong to UserNotificationCenter,
+/// CoreServicesUIAgent or SecurityAgent, not to the app being driven. `index` is the window's w<index>.
+// shortcut: sheets and popups without an AXDialog/AXSystemDialog subrole are not listed; add them if prompts slip by.
+func dialogWindows() -> [(pid: pid_t, owner: String, index: Int, el: AXUIElement)] {
+    let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    var seen = Set<pid_t>(), found: [(pid: pid_t, owner: String, index: Int, el: AXUIElement)] = []
+    for w in list {
+        guard let pid = w[kCGWindowOwnerPID as String] as? pid_t, seen.insert(pid).inserted else { continue }
+        for (i, win) in windows(axApp(pid, timeout: 0.5)).enumerated() where ["AXDialog", "AXSystemDialog"].contains(str(win, kAXSubroleAttribute) ?? "") {
+            found.append((pid, w[kCGWindowOwnerName as String] as? String ?? "pid \(pid)", i, win))
+        }
+    }
+    return found
+}
+
+/// The AXStaticText values in a dialog.
+func dialogTexts(_ win: AXUIElement) -> [String] {
+    var texts: [String] = []
+    walk([("w", win)], limit: 300) { e, _, _ in
+        if str(e, kAXRoleAttribute) == "AXStaticText", let v = str(e, kAXValueAttribute) { texts.append(v.replacingOccurrences(of: "\n", with: "⏎")) }
+    }
+    return texts
+}
+
+/// One line per dialog on screen other than `except`, with its buttons, so a prompt from another process is not missed.
+func dialogHint(except: AXUIElement? = nil) -> [String] {
+    dialogWindows().filter { d in except.map { !CFEqual($0, d.el) } ?? true }.map { d in
+        let t = dialogTexts(d.el).first ?? str(d.el, kAXTitleAttribute) ?? ""
+        var buttons: [String] = []
+        walk([("w\(d.index)", d.el)], limit: 300) { e, id, _ in
+            if str(e, kAXRoleAttribute) == "AXButton" { buttons.append("[\(id)] \"\(label(e) ?? "")\"") }
+        }
+        return "also on screen: dialog from \(d.owner) (pid \(d.pid)): \"\(t.count > 60 ? String(t.prefix(59)) + "…" : t)\""
+            + (buttons.isEmpty ? " (deskhand dialogs)" : "; buttons: \(buttons.joined(separator: " ")) (press \(d.pid) --on ID)")
+    }
+}
 
 /// The element's own text, else its first child's (a cell's text usually lives in an AXStaticText child).
 func label(_ e: AXUIElement) -> String? {
@@ -249,6 +341,19 @@ func menuChild(_ el: AXUIElement, _ title: String) -> AXUIElement? {
     return fallback
 }
 
+/// One line per item under a menu bar or menu item: title, shortcut, ">" for a submenu, "(disabled)".
+func menuLines(_ el: AXUIElement) -> [String] {
+    children(el).flatMap { str($0, kAXRoleAttribute) == "AXMenu" ? children($0) : [$0] }.compactMap { c in
+        guard let t = str(c, kAXTitleAttribute) else { return nil } // separators
+        var s = t
+        if let ch = str(c, "AXMenuItemCmdChar") { s += "  " + shortcutText(ch, (attr(c, "AXMenuItemCmdModifiers") as? Int) ?? 0) }
+        if children(c).contains(where: { str($0, kAXRoleAttribute) == "AXMenu" }), str(c, kAXRoleAttribute) != "AXMenuBarItem" { s += "  >" }
+        if let en = attr(c, kAXEnabledAttribute) as? Bool, !en { s += "  (disabled)" }
+        return s
+    }
+}
+func noMenuItem(_ title: String, _ el: AXUIElement) -> Fail { Fail("menu: no item \"\(title)\"; here: " + menuLines(el).joined(separator: ", ")) }
+
 let appParam = Param("app", "app name, bundle ID or PID")
 let roleParam = Param("role", optional: true, named: true, "only this role, e.g. AXButton")
 
@@ -263,27 +368,35 @@ let axCommands: [Command] = [
     },
     Command(name: "find", summary: "elements whose title, description, identifier, value, help or placeholder contains QUERY",
             params: [appParam, Param("query", "text to look for, case-insensitive; exact matches come first"), roleParam,
-                     Param("limit", .number, optional: true, named: true, "most matches to print (default 50)")]) { a in
+                     Param("limit", .number, optional: true, named: true, "most matches to print (default 50)"),
+                     Param("full", .flag, "also print each match's whole value below it (a document's text), up to ~40,000 chars in all")]) { a in
         let (hits, complete) = try matches(try a.str("app"), try a.str("query"), role: a.opt("role"))
         let limit = Int(try a.optNum("limit") ?? 50)
-        for h in hits.prefix(limit) { out("[\(h.id)] " + describe(h.el)) }
+        var left = 40_000, cut = 0
+        for h in hits.prefix(limit) {
+            out("[\(h.id)] " + describe(h.el))
+            guard a.flag("full"), let v = str(h.el, kAXValueAttribute) else { continue }
+            if left > 0 { out(String(v.prefix(left))) }
+            cut += max(0, v.count - left); left = max(0, left - v.count)
+        }
+        if cut > 0 { out("… (\(cut) more chars; narrow with --role or a longer query)") }
         if hits.count > limit { out("… \(hits.count - limit) more (--limit)") }
-        if hits.isEmpty { out("no match") }
+        if hits.isEmpty { out(windows(try appElement(try a.str("app"))).isEmpty ? noWindow(try a.str("app")) : "no match") }
         if !complete { out("… " + cutShort) }
     },
     Command(name: "press", summary: "AXPress an element by QUERY or --on ID (clicks its center when it has no AXPress)",
-            params: [appParam, Param("query", optional: true, "text to look for, as in find"),
+            params: [appParam, Param("query", optional: true, "text to look for, as in find, but a value must equal it"),
                      Param("on", optional: true, named: true, "element ID from find, see or tree"), roleParam,
                      Param("n", .number, optional: true, named: true, "which match, 1-based (default 1)")]) { a in
-        let t = try target(a, query: "query")
-        out(try pressOrClick(t.el) + " [\(t.id)] " + describe(t.el))
+        let t = try target(a, query: "query"), before = describe(t.el) // pressing may close its window
+        out(try pressOrClick(t.el) + " [\(t.id)] " + before)
     },
     Command(name: "click", summary: "click at X Y, or the center of an element (--app with --on ID or --query Q)",
             params: [Param("x", .number, optional: true, "screen x in points"), Param("y", .number, optional: true, "screen y in points"),
                      Param("kind", .choice(["left", "right", "double"]), optional: true, "default left; with --app, give it as --kind"),
                      Param("app", optional: true, named: true, "app name, bundle ID or PID, to click an element"),
                      Param("on", optional: true, named: true, "element ID from find, see or tree"),
-                     Param("query", optional: true, named: true, "text to look for, as in find"), roleParam,
+                     Param("query", optional: true, named: true, "text to look for, as in find, but a value must equal it"), roleParam,
                      Param("n", .number, optional: true, named: true, "which match, 1-based (default 1)")]) { a in
         let kind = a.opt("kind") ?? "left"
         if a.has("app") {
@@ -330,9 +443,9 @@ let axCommands: [Command] = [
                      Param("gone", .flag, "wait for it to disappear instead"),
                      Param("timeout", .number, optional: true, named: true, "seconds (default 10)")]) { a in
         let appName = try a.str("app"), q = try a.str("query"), gone = a.flag("gone")
-        let timeout = try a.optNum("timeout") ?? 10
-        let deadline = Date().addingTimeInterval(timeout)
-        var last = ""
+        let (timeout, note) = waitLimit(try a.optNum("timeout") ?? 10)
+        let start = Date(), deadline = start.addingTimeInterval(timeout), before = dialogWindows().map(\.el)
+        var last = "", polls = 0
         while true {
             do {
                 let (hits, complete) = try matches(appName, q, role: a.opt("role"))
@@ -346,7 +459,14 @@ let axCommands: [Command] = [
                 if gone, (try? app(appName)) == nil { out("gone"); return }
                 last = message(error) // not running yet: keep polling
             }
-            guard Date() < deadline else { throw Fail("wait: timed out after \(timeout) s for \"\(q)\"\(gone ? " to go" : ""); last: \(last)") }
+            polls += 1
+            // Every ~2 s: a new dialog (a sheet, a system prompt) won't go away by itself, so say so instead of timing out.
+            if polls % 8 == 0, dialogWindows().contains(where: { d in !before.contains { CFEqual($0, d.el) } }) {
+                throw Fail("wait: stopped after \(Int(Date().timeIntervalSince(start))) s: a dialog appeared" + dialogHint().map { "\n" + $0 }.joined())
+            }
+            guard Date() < deadline else {
+                throw Fail("wait: timed out after \(timeout) s for \"\(q)\"\(gone ? " to go" : ""); last: \(last)\(note)" + dialogHint().map { "\n" + $0 }.joined())
+            }
             RunLoop.current.run(until: Date().addingTimeInterval(0.25)) // not usleep: NSWorkspace sees launches only via the run loop
         }
     },
@@ -354,27 +474,38 @@ let axCommands: [Command] = [
             params: [appParam, Param("path", optional: true, named: true, "PNG to write with the front window"),
                      Param("annotate", .flag, "draw the element IDs onto the PNG")]) { a in
         let name = try a.str("app"), root = try appElement(name), ws = windows(root)
-        guard !ws.isEmpty else { out("\(name) has no open window"); return }
+        guard !ws.isEmpty else { out(noWindow(name)); dialogHint().forEach(out); return }
         let front = element(root, kAXMainWindowAttribute) ?? element(root, kAXFocusedWindowAttribute)
         let i = front.flatMap { f in ws.firstIndex { CFEqual($0, f) } } ?? 0
         let bounds = frame(ws[i])
         var boxes: [(label: String, rect: CGRect)] = []
         let complete = walk([("w\(i)", ws[i])]) { e, id, _ in
-            guard let role = str(e, kAXRoleAttribute), actionableRoles.contains(role), let f = frame(e), f.width > 0, f.height > 0,
-                  bounds?.intersects(f) ?? true else { return }
-            let text = label(e)
-            if text == nil, role == "AXRow" || role == "AXCell" { return }
-            out("[\(id)] \(role)\(str(e, kAXSubroleAttribute).map { "/" + $0 } ?? "") \"\((text ?? "").replacingOccurrences(of: "\n", with: "⏎").prefix(60))\" " + rect(f))
-            boxes.append((id, f))
+            guard let l = seeLine(e, id, within: bounds) else { return }
+            out(l.text)
+            boxes.append((id, l.frame))
         }
         if boxes.isEmpty { out("no actionable elements in [w\(i)] " + describe(ws[i])) }
         if !complete { out("… (stopped at 10000 elements or 5 s)") }
+        dialogHint(except: ws[i]).forEach(out)
         guard a.has("path") || a.flag("annotate") else { return }
         let path = URL(fileURLWithPath: a.opt("path") ?? NSTemporaryDirectory() + "deskhand-see.png").standardizedFileURL.path
         let covers = try capture(to: path, windowOf: try app(name).processIdentifier)
         if a.flag("annotate") { try annotate(path, origin: covers.origin, boxes: boxes) }
         out("image covers " + rect(covers) + ": pixel x,y is screen point x+\(Int(covers.minX)),y+\(Int(covers.minY))")
         outImage(path)
+    },
+    Command(name: "dialogs", summary: "dialog windows on screen, whichever process owns them (system prompts too): text, elements, how to answer",
+            params: []) { _ in
+        let ds = dialogWindows()
+        if ds.isEmpty { out("no dialogs on screen") }
+        for d in ds {
+            out("dialog from \(d.owner) (pid \(d.pid)): [w\(d.index)] " + describe(d.el))
+            for t in dialogTexts(d.el) { out("  \"\(t)\"") }
+            walk([("w\(d.index)", d.el)], limit: 300) { e, id, _ in
+                if let l = seeLine(e, id, within: nil) { out(l.text) }
+            }
+            out("answer: press \(d.pid) --on ID, or press \(d.pid) \"BUTTON TITLE\" --role AXButton") // no real title: it would read as advice
+        }
     },
     Command(name: "menu", summary: "choose a menu bar item by titles, e.g. \"File>Export…\"; --list (or no PATH) lists that level",
             params: [appParam, Param("path", optional: true, "titles separated by >"), Param("list", .flag, "list the items instead of choosing")]) { a in
@@ -387,27 +518,21 @@ let axCommands: [Command] = [
             // list as empty; open them with menu PATH first if that bites.
             var el = bar
             for t in titles {
-                guard let n = menuChild(el, t) else { throw Fail("menu: no item \"\(t)\"") }
+                guard let n = menuChild(el, t) else { throw noMenuItem(t, el) }
                 el = n
             }
-            let items = children(el).flatMap { str($0, kAXRoleAttribute) == "AXMenu" ? children($0) : [$0] }
-            for c in items {
-                guard let t = str(c, kAXTitleAttribute) else { continue } // separators
-                var s = t
-                if let ch = str(c, "AXMenuItemCmdChar") { s += "  " + shortcutText(ch, (attr(c, "AXMenuItemCmdModifiers") as? Int) ?? 0) }
-                if children(c).contains(where: { str($0, kAXRoleAttribute) == "AXMenu" }), str(c, kAXRoleAttribute) != "AXMenuBarItem" { s += "  >" }
-                if let en = attr(c, kAXEnabledAttribute) as? Bool, !en { s += "  (disabled)" }
-                out(s)
-            }
+            menuLines(el).forEach(out)
             return
         }
         target.activate(options: [])
         usleep(200_000)
         var el = bar
         for title in titles {
-            guard let n = menuChild(el, title) else {
+            let n = menuChild(el, title)
+            guard let n, attr(n, kAXEnabledAttribute) as? Bool != false else {
+                let fail = n == nil ? noMenuItem(title, el) : Fail("menu: \"\(title)\" is disabled") // listed while the menu is open
                 if !CFEqual(el, bar) { try? pressCombo("esc") } // close the menu opened on the way
-                throw Fail("menu: no item \"\(title)\"")
+                throw fail
             }
             try axPress(n)
             usleep(150_000)
@@ -451,8 +576,15 @@ let axTests: [(String, () throws -> Void)] = [
         try check(ranked(items, "Save") == ["b", "e", "a", "c"], "ranked \(ranked(items, "Save"))")
         try check(ranked(items, "zzz").isEmpty, "no match")
         try check(ranked(items, "").count == items.count, "empty query matches all")
+        let texts = [(kAXTitleAttribute, "Save"), (kAXValueAttribute, "please save it"), (kAXValueAttribute, "SAVE")]
+        try check(queryTexts(texts, "save", valueExact: true) == ["Save", "SAVE"], "press: value only when equal")
+        try check(queryTexts(texts, "save", valueExact: false).count == 3, "find: every text")
         try check(roleMatches("AXButton", "button") && roleMatches("AXButton", "axbutton") && roleMatches("AXButton", nil)
                   && !roleMatches("AXButton", "AXCheckBox") && !roleMatches(nil, "AXButton"), "role filter")
+    }),
+    ("Chromium-family bundles by framework name", {
+        try check(isChromium(["Sparkle.framework", "Google Chrome Framework.framework"]) && isChromium(["Electron Framework.framework"]), "chromium")
+        try check(!isChromium(["Sparkle.framework", "Squirrel.framework"]) && !isChromium([]), "native")
     }),
     ("menu shortcut text", {
         try check(shortcutText("N", 0) == "⌘N" && shortcutText("N", 1) == "⇧⌘N" && shortcutText("F", 8 | 4) == "⌃F"

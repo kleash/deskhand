@@ -56,24 +56,39 @@ names and parameters.
 
 | | |
 |---|---|
-| Look | `see`, `shot`, `find`, `tree`, `displays`, `window list`, `app list`, `menu --list`, `menubar list`, `dock list` |
+| Look | `see`, `dialogs`, `shot`, `ocr`, `find [--full]`, `tree`, `displays`, `window list`, `app list`, `menu --list`, `menubar list`, `dock list` |
 | Act on elements | `press`, `click --on/--query`, `set-value`, `action`, `menu`, `menubar click`, `dock click` |
 | Input | `click X Y`, `drag`, `scroll`, `move`, `key`, `type`, `paste`, `clipboard` |
 | Apps and windows | `app launch/quit/activate/hide`, `window focus/move/resize/maximize/minimize/close` |
 | Wait | `wait APP QUERY [--gone] [--timeout S]` |
+| Several at once (MCP) | `batch`: steps in CLI words, run in order, stopping at the first failure or system prompt |
 
 How it behaves:
 - **Coordinates** are global screen points with a top-left origin. Screenshots are scaled so that one image pixel is
-  one point.
+  one point, and they reach current Claude models (4.7 and later) unscaled when they fit (2,576 px, about 3.7 MP), so a pixel is
+  still a point; larger ones are scaled and say by how much.
+- **`ocr`** reads text with Apple's Vision from windows that have no elements (remote desktops, games, canvases), with
+  each line's box in points; **`find --full`** prints whole values, such as a document's text.
 - **Element IDs** like `w0/3/1~a3f9` are paths into the window's accessibility tree, plus a fingerprint of the
   element. An ID whose element has changed is refused instead of clicking whatever moved into its place.
 - **Only one driver at a time**, because it uses the real screen, mouse and keyboard.
+- **`--background`** on `key` and `type` (with `--app`) sends the keys to that app only, leaving the front app and the pointer alone; menu shortcuts (cmd+a, cmd+v) are often ignored there.
+- **Chrome and Electron apps** (VS Code, Slack, Claude) expose their page content as elements too: deskhand asks them
+  to build that tree when it addresses them by name.
+
+## Unattended use
+
+- **Popups**: `deskhand dialogs` lists every dialog on screen with its text and buttons, including system prompts owned
+  by other processes; `see` and a timed-out `wait` mention them. The skill tells the agent which ones it may answer.
+- **Keep the Mac awake and unlocked**: deskhand can't act on or unlock a locked screen (`deskhand permissions` reports
+  it). `caffeinate -d` keeps the display awake; screen-lock settings are the owner's choice.
+- **Password and Touch ID prompts** can't be answered by deskhand; someone has to be there.
 
 ## Compared with Peekaboo
 
 [Peekaboo](https://github.com/openclaw/Peekaboo) does more: built-in AI agents, background input, Spaces and video
 capture. deskhand is the small alternative:
-- about 1,400 lines of Swift you can read in an afternoon
+- about 1,700 lines of Swift you can read in an afternoon
 - no AI, no network, no runtime dependencies
 - runs on macOS 13+ instead of 15+
 - installs in one command into Claude Code and Gemini CLI

@@ -2,7 +2,9 @@
 // pointer or in front, exactly like a person's).
 import AppKit
 
-func post(_ e: CGEvent?) { e?.post(tap: .cghidEventTap); usleep(15_000) }
+/// Set only while key, type or paste --background runs (run() clears it): their keys go to that process alone.
+var keyPid: pid_t?
+func post(_ e: CGEvent?) { if let keyPid { e?.postToPid(keyPid) } else { e?.post(tap: .cghidEventTap) }; usleep(15_000) }
 
 func mouse(_ type: CGEventType, _ p: CGPoint, _ button: CGMouseButton = .left, clicks: Int64 = 1, flags: CGEventFlags = []) {
     let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: button)
@@ -76,8 +78,9 @@ func holdModifiers(_ mods: [Modifier], _ down: Bool) {
     }
 }
 
-func pressCombo(_ combo: String) throws {
-    let (code, mods) = try parseCombo(combo)
+func pressCombo(_ combo: String) throws { pressKey(try parseCombo(combo)) }
+func pressKey(_ k: (key: CGKeyCode, mods: [Modifier])) {
+    let (code, mods) = k
     let flags = CGEventFlags(mods.map(\.flag))
     holdModifiers(mods, true)
     postKey(code, true, flags)
@@ -119,27 +122,68 @@ func typeText(_ s: String) {
     }
 }
 
+/// With --app, makes that app frontmost before keystrokes (they go to whatever app is in front), or refuses.
+func frontmost(_ name: String?) throws {
+    guard let name else { return }
+    let target = try app(name), pid = target.processIdentifier
+    // A fresh AX read: NSWorkspace.frontmostApplication goes stale without a run loop.
+    func front() -> pid_t? {
+        guard let e = element(AXUIElementCreateSystemWide(), kAXFocusedApplicationAttribute) else { return nil }
+        var p: pid_t = 0
+        return AXUIElementGetPid(e, &p) == .success ? p : nil
+    }
+    // No focused app (an active app with no window open): ask the target itself.
+    func inFront() -> Bool { let f = front(); return f == pid || f == nil && attr(axApp(pid, timeout: 1), kAXFrontmostAttribute) as? Bool == true }
+    if inFront() { return }
+    target.activate(options: [])
+    AXUIElementSetAttributeValue(axApp(pid, timeout: 3), kAXFrontmostAttribute as CFString, kCFBooleanTrue) // works where activate is refused
+    guard waitFor(1, inFront) else {
+        throw Fail("not typing: \(front().flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName } ?? "no app") is frontmost, not \(name)")
+    }
+}
+let frontParam = Param("app", optional: true, named: true, "app name, bundle ID or PID to bring in front first; refuses when it won't come")
+let backgroundParam = Param("background", .flag, "with --app: send the keys to that app only, leaving the front app alone")
+/// --app brings the app in front; --app with --background aims this command's keys at its process instead.
+func keyTarget(_ a: Args) throws {
+    guard a.flag("background") else { return try frontmost(a.opt("app")) }
+    guard let name = a.opt("app") else { throw Fail("--background needs --app APP: nothing was sent") }
+    keyPid = try app(name).processIdentifier
+}
+
 let inputCommands: [Command] = [
     Command(name: "key", summary: "press key combos in turn: cmd+n, cmd+shift+period, return, esc, tab, down, f5",
-            params: [Param("combo", .rest, "one or more combos: modifiers (cmd, shift, alt, ctrl, fn) and a key joined by +, e.g. cmd+shift+z, return, pgdown, f12, kp5")]) { a in
+            params: [Param("combo", .rest, "one or more combos: modifiers (cmd, shift, alt, ctrl, fn) and a key joined by +, e.g. cmd+shift+z, return, pgdown, f12, kp5"),
+                     frontParam, backgroundParam]) { a in
         guard !a.list("combo").isEmpty else { throw Fail("key: missing combo") }
-        for c in a.list("combo") { try pressCombo(c) }
+        let keys = try a.list("combo").map(parseCombo) // all parsed before any is pressed
+        try keyTarget(a)
+        keys.forEach(pressKey)
     },
     Command(name: "type", summary: "type TEXT as Unicode (any keyboard layout); newline and tab are sent as Return and Tab",
-            params: [Param("text", .rest, "the text")]) { a in
+            params: [Param("text", .rest, "the text"), frontParam, backgroundParam]) { a in
+        try keyTarget(a)
         typeText(a.list("text").joined(separator: " "))
     },
     Command(name: "paste", summary: "paste TEXT through the clipboard (fast for long text), then restore the clipboard",
-            params: [Param("text", .rest, "the text")]) { a in
+            params: [Param("text", .rest, "the text"), frontParam]) { a in // no --background: apps ignore a background cmd+v
+        try frontmost(a.opt("app"))
         let pb = NSPasteboard.general
-        // shortcut: only the clipboard's plain text is restored (images, files, rich text are lost); save every item's types if that matters.
-        let saved = pb.string(forType: .string)
+        let saved = (pb.pasteboardItems ?? []).map { item -> NSPasteboardItem in
+            let copy = NSPasteboardItem()
+            for t in item.types { if let d = item.data(forType: t) { copy.setData(d, forType: t) } }
+            return copy
+        }
         pb.clearContents()
-        pb.setString(a.list("text").joined(separator: " "), forType: .string)
+        let temp = NSPasteboardItem()
+        temp.setString(a.list("text").joined(separator: " "), forType: .string)
+        temp.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType")) // clipboard managers skip it
+        pb.writeObjects([temp])
         try pressCombo("cmd+v")
         usleep(300_000) // the app reads the pasteboard asynchronously after cmd+v
         pb.clearContents()
-        if let saved { pb.setString(saved, forType: .string) }
+        // A password manager's concealed or transient copy is not put back: that would defeat its auto-clear.
+        let secret = saved.contains { $0.types.contains { ["org.nspasteboard.ConcealedType", "org.nspasteboard.TransientType"].contains($0.rawValue) } }
+        if !saved.isEmpty, !secret { pb.writeObjects(saved) }
     },
     Command(name: "clipboard", summary: "get, set or clear the clipboard's text",
             params: [Param("action", .choice(["get", "set", "clear"]), "get prints the text; set TEXT replaces it; clear empties it"),
@@ -195,6 +239,15 @@ let inputTests: [(String, () throws -> Void)] = [
         try check(k == 24 && m.map(\.code) == [55, 56], "cmd+shift+=")
         try check(try parseCombo("cmd+-").key == 27, "cmd+-")
         try check((try? parseCombo("hyper+a")) == nil, "unknown modifier")
+    }),
+    ("--background needs --app", {
+        for name in ["key", "type"] {
+            let c = commands.first { $0.name == name }!, a = try parse(c, ["--app", "TextEdit", "--background", "a"])
+            try check(a.flag("background") && a.opt("app") == "TextEdit", "\(name) --background \(a.values)")
+        }
+        try check((try? keyTarget(Args(values: ["background": ["true"]]))) == nil && keyPid == nil, "refused before any key")
+        try? run(Command(name: "t", summary: "", params: [], ax: false) { _ in keyPid = 1; throw Fail("x") }, Args(values: [:]))
+        try check(keyPid == nil, "run() clears keyPid even on a throw")
     }),
     ("typing chunks", {
         try check(typingChunks("a\tb\r\nc\n") == ["a", "\t", "b", "\n", "c", "\n"], "\(typingChunks("a\tb\r\nc\n"))")

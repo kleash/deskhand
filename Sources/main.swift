@@ -5,7 +5,7 @@
 // app, not every terminal, needs Screen Recording.
 import AppKit
 
-let version = "0.1.0"
+let version = "0.2.0"
 
 struct Fail: Error { let message: String; init(_ m: String) { message = m } }
 func message(_ e: Error) -> String { (e as? Fail)?.message ?? "\(e)" }
@@ -50,10 +50,26 @@ struct Args {
 // Output: printed by the CLI, collected (text and image paths) by the MCP server.
 var mcpMode = false
 var outText: [String] = []
-var outImages: [String] = []
+var outImages: [[String: Any]] = []
+var batchEnd: Date? // while an MCP batch runs: its time limit
 func out(_ s: String) { if mcpMode { outText.append(s) } else { print(s) } }
-/// A PNG the caller should see: its path is printed, and the MCP server also returns the image itself.
-func outImage(_ path: String) { outImages.append(path); out(path) }
+/// A PNG the caller should see: its path is printed, and the MCP server also returns the image itself, encoded now
+/// because a later batch step may write the same path.
+func outImage(_ path: String) {
+    out(path)
+    guard mcpMode else { return }
+    do {
+        let img = try mcpImage(path)
+        img.note.map(out)
+        outImages.append(["type": "image", "data": img.data.base64EncodedString(), "mimeType": img.mime])
+    } catch { out("image not attached: \(message(error))") }
+}
+/// A wait's seconds and what its timeout error adds: MCP waits stop at 60 s (in a batch, at its time limit) so a tool
+/// call can't outlast the client's timeout.
+func waitLimit(_ asked: Double) -> (seconds: Double, note: String) {
+    let cap = min(60, batchEnd.map { max(0, $0.timeIntervalSinceNow) } ?? 60)
+    return mcpMode && asked > cap ? (cap, "; MCP waits stop at 60 s, in a batch at its 90 s limit (wait again, or run \"deskhand wait\" in a background shell)") : (asked, "")
+}
 
 let commands: [Command] = axCommands + inputCommands + appCommands + captureCommands
 
@@ -133,6 +149,8 @@ let axMessage = "deskhand: no Accessibility permission for the process running i
 
 func run(_ c: Command, _ a: Args) throws {
     if c.ax && !AXIsProcessTrusted() { throw Fail(axMessage) }
+    if c.ax && screenLocked() { throw Fail("screen is locked: deskhand can't act on or unlock it; someone must unlock the Mac") }
+    defer { keyPid = nil } // a long-lived MCP server: --background must never outlive its command
     try c.run(a)
 }
 
@@ -148,6 +166,18 @@ let mainTests: [(String, () throws -> Void)] = [
         try check((try? parse(c, ["1", "c"])) == nil, "choice validated")
         let r = Command(name: "r", summary: "", params: [Param("text", .rest, "t")]) { _ in }
         try check(try parse(r, ["--", "--a", "b"]).list("text") == ["--a", "b"], "rest after --")
+        let type = commands.first { $0.name == "type" }!, t = try parse(type, ["--app", "TextEdit", "hi", "there"])
+        try check(t.opt("app") == "TextEdit" && t.list("text") == ["hi", "there"], "type --app \(t.values)")
+        try check(try parse(type, ["--", "--app", "x"]).values == ["text": ["--app", "x"]], "--app after -- is text")
+    }),
+    ("MCP waits capped at 60 s", {
+        defer { mcpMode = false }
+        try check(waitLimit(300).seconds == 300 && waitLimit(300).note.isEmpty, "CLI unchanged")
+        mcpMode = true
+        try check(waitLimit(300).seconds == 60 && !waitLimit(300).note.isEmpty && waitLimit(10) == (10, ""), "MCP capped")
+        batchEnd = Date().addingTimeInterval(5)
+        defer { batchEnd = nil }
+        try check(waitLimit(30).seconds <= 5 && !waitLimit(30).note.isEmpty, "batch: capped at its time left")
     }),
 ]
 
