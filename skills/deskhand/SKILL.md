@@ -44,6 +44,14 @@ directly. After answering, check the dialog is gone before reporting it answered
 - To leave the person's focus alone (they may be using the Mac): `press` (on an element with AXPress), `set-value` and
   `action` (but AXRaise) never bring the app forward, and `key`/`type --app APP --background` send the keys to that
   app only; `click`, `drag`, `scroll` and `menu` need it in front (`press` without AXPress clicks, so brings it there). Menu shortcuts (cmd+a, cmd+v) and some apps ignore background keys: check with `find --full`, else use plain `--app`.
+- Multi-select and text: `click --modifiers cmd` (or `shift`) for cmd-click and shift-click; `click --kind triple` selects a
+  line or paragraph. `see APP --window N` looks at another window than the front one (N from `window list`).
+- By element, not coordinates: `drag --app APP --from "Item" --to "Folder"` (IDs or query text), `move --app APP --query X`
+  to hover, `scroll -5 --app APP --query X` to scroll that area. For windows with no elements,
+  `click --app APP --text "Save"` clicks the line of text found by OCR.
+- Several sessions on this Mac: acting commands (press, click, key, type, drag...) take a 30 s lease; if another session
+  holds it, deskhand waits up to 10 s and then says so: wait and retry rather than fighting for the mouse. Reads
+  (`see`, `find`, `shot`) never wait. `DESKHAND_NO_LOCK=1` turns it off.
 - Reading: `find APP "" --role AXTextArea --full` reads a whole document or field without touching the clipboard.
 - `ocr --app APP [QUERY]` reads windows with no elements (iPhone Mirroring, remote desktops, games, canvases) and
   gives each line's box to click; the first `ocr` after a restart can take up to a minute.

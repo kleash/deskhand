@@ -195,6 +195,22 @@ func ocrRect(_ b: CGRect, in rect: CGRect) -> CGRect {
     CGRect(x: rect.minX + b.minX * rect.width, y: rect.minY + (1 - b.maxY) * rect.height, width: b.width * rect.width, height: b.height * rect.height)
 }
 
+/// Lines of text on the target (--display, --app or --region) with their screen rects, top to bottom; query filters them.
+func ocrLines(_ a: Args, _ cmd: String, query: String?) throws -> [(text: String, rect: CGRect)] {
+    let t = try captureTarget(a, cmd), path = NSTemporaryDirectory() + "deskhand-ocr-\(getpid()).png"
+    defer { try? FileManager.default.removeItem(atPath: path) }
+    // Full resolution: small UI text is misread on the points-scaled image.
+    let covers = try capture(to: path, display: t.display, windowOf: t.windowOf, region: t.region, full: true)
+    let request = VNRecognizeTextRequest()
+    request.recognitionLevel = .accurate
+    try VNImageRequestHandler(url: URL(fileURLWithPath: path)).perform([request])
+    let q = query.flatMap { $0.isEmpty ? nil : $0 } // "" means every line (Foundation's contains("") is false)
+    return (request.results ?? []).compactMap { o -> (text: String, rect: CGRect)? in
+        guard let c = o.topCandidates(1).first, c.confidence >= 0.3, q.map({ c.string.localizedCaseInsensitiveContains($0) }) ?? true else { return nil }
+        return (c.string, ocrRect(o.boundingBox, in: covers))
+    }.sorted { ($0.rect.minY, $0.rect.minX) < ($1.rect.minY, $1.rect.minX) }
+}
+
 let captureCommands: [Command] = [
     Command(name: "shot", summary: "screenshot of a display (default the main one), an app's front window or a region, scaled to points",
             params: [Param("path", "PNG to write")] + targetParams, ax: false) { a in
@@ -205,18 +221,7 @@ let captureCommands: [Command] = [
     },
     Command(name: "ocr", summary: "text on screen read by Vision (for windows with no elements): \"text\" @x,y wxh in screen points, top to bottom",
             params: [Param("query", optional: true, "only lines containing this, case-insensitive")] + targetParams, ax: false) { a in
-        let t = try captureTarget(a, "ocr"), path = NSTemporaryDirectory() + "deskhand-ocr-\(getpid()).png"
-        defer { try? FileManager.default.removeItem(atPath: path) }
-        // Full resolution: small UI text is misread on the points-scaled image.
-        let covers = try capture(to: path, display: t.display, windowOf: t.windowOf, region: t.region, full: true)
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        try VNImageRequestHandler(url: URL(fileURLWithPath: path)).perform([request])
-        let q = a.opt("query").flatMap { $0.isEmpty ? nil : $0 } // "" means every line (Foundation's contains("") is false)
-        let lines = (request.results ?? []).compactMap { o -> (text: String, rect: CGRect)? in
-            guard let c = o.topCandidates(1).first, c.confidence >= 0.3, q.map({ c.string.localizedCaseInsensitiveContains($0) }) ?? true else { return nil }
-            return (c.string, ocrRect(o.boundingBox, in: covers))
-        }.sorted { ($0.rect.minY, $0.rect.minX) < ($1.rect.minY, $1.rect.minX) }
+        let lines = try ocrLines(a, "ocr", query: a.opt("query"))
         for l in lines.prefix(150) { out("\"\(l.text)\" " + rect(l.rect)) }
         if lines.count > 150 { out("… \(lines.count - 150) more: narrow with QUERY or --region") }
         if lines.isEmpty { out("no text found") }

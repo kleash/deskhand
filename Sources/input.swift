@@ -13,13 +13,18 @@ func mouse(_ type: CGEventType, _ p: CGPoint, _ button: CGMouseButton = .left, c
     post(e)
 }
 
-/// kind: left, right or double.
-func clickAt(_ p: CGPoint, _ kind: String) {
-    mouse(.mouseMoved, p)
+/// kind: left, right, double or triple; mods are held through the click (cmd-click, shift-click).
+func clickAt(_ p: CGPoint, _ kind: String, _ mods: [Modifier] = []) {
+    let f = CGEventFlags(mods.map(\.flag))
+    holdModifiers(mods, true)
+    defer { holdModifiers(mods, false) }
+    mouse(.mouseMoved, p, flags: f)
     switch kind {
-    case "right": mouse(.rightMouseDown, p, .right); mouse(.rightMouseUp, p, .right)
-    case "double": mouse(.leftMouseDown, p); mouse(.leftMouseUp, p); mouse(.leftMouseDown, p, clicks: 2); mouse(.leftMouseUp, p, clicks: 2)
-    default: mouse(.leftMouseDown, p); mouse(.leftMouseUp, p)
+    case "right": mouse(.rightMouseDown, p, .right, flags: f); mouse(.rightMouseUp, p, .right, flags: f)
+    default:
+        for n in 1...(kind == "triple" ? 3 : kind == "double" ? 2 : 1) {
+            mouse(.leftMouseDown, p, clicks: Int64(n), flags: f); mouse(.leftMouseUp, p, clicks: Int64(n), flags: f)
+        }
     }
 }
 
@@ -197,22 +202,30 @@ let inputCommands: [Command] = [
         default: pb.clearContents()
         }
     },
-    Command(name: "move", summary: "move the pointer to screen point X Y",
-            params: [Param("x", .number, "screen x in points"), Param("y", .number, "screen y in points")]) { a in
-        mouse(.mouseMoved, CGPoint(x: try a.num("x"), y: try a.num("y")))
+    Command(name: "move", summary: "move the pointer to screen point X Y, or to an element's center (hover)",
+            params: [Param("x", .number, optional: true, "screen x in points"), Param("y", .number, optional: true, "screen y in points")] + elementPointParams) { a in
+        mouse(.mouseMoved, try pointArg(a, "move"))
     },
-    Command(name: "scroll", summary: "scroll by DY lines (negative = down) and --dx columns (negative = right), optionally at X Y",
+    Command(name: "scroll", summary: "scroll by DY lines (negative = down) and --dx columns (negative = right), optionally at X Y or over an element",
             params: [Param("dy", .number, "lines; negative scrolls down"), Param("x", .number, optional: true, "screen x"),
                      Param("y", .number, optional: true, "screen y"),
-                     Param("dx", .number, optional: true, named: true, "horizontal lines; negative scrolls right")]) { a in
-        if let x = try a.optNum("x"), let y = try a.optNum("y") { mouse(.mouseMoved, CGPoint(x: x, y: y)) }
+                     Param("dx", .number, optional: true, named: true, "horizontal lines; negative scrolls right")] + elementPointParams) { a in
+        if a.has("app") || (a.has("x") && a.has("y")) { mouse(.mouseMoved, try pointArg(a, "scroll")) }
         post(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: Int32(try a.num("dy")),
                      wheel2: Int32(try a.optNum("dx") ?? 0), wheel3: 0))
     },
-    Command(name: "drag", summary: "press at X1 Y1, move, release at X2 Y2, optionally holding --modifiers",
-            params: [Param("x1", .number, "from x"), Param("y1", .number, "from y"), Param("x2", .number, "to x"), Param("y2", .number, "to y"),
+    Command(name: "drag", summary: "press at X1 Y1, move, release at X2 Y2 (or --app APP --from ELEMENT --to ELEMENT), optionally holding --modifiers",
+            params: [Param("x1", .number, optional: true, "from x"), Param("y1", .number, optional: true, "from y"),
+                     Param("x2", .number, optional: true, "to x"), Param("y2", .number, optional: true, "to y"),
+                     Param("app", optional: true, named: true, "app name, bundle ID or PID, to drag between elements"),
+                     Param("from", optional: true, named: true, "element ID or query text to press on (with --app)"),
+                     Param("to", optional: true, named: true, "element ID or query text to release on (with --app)"),
                      Param("modifiers", optional: true, named: true, "keys held during the drag, comma-separated: cmd,shift,alt,ctrl")]) { a in
-        let p = CGPoint(x: try a.num("x1"), y: try a.num("y1")), q = CGPoint(x: try a.num("x2"), y: try a.num("y2"))
+        let p, q: CGPoint
+        if let name = a.opt("app") {
+            guard let f = a.opt("from"), let t = a.opt("to") else { throw Fail("drag: --app needs --from and --to") }
+            p = try centerPoint(try specElement(name, f)); q = try centerPoint(try specElement(name, t))
+        } else { p = CGPoint(x: try a.num("x1"), y: try a.num("y1")); q = CGPoint(x: try a.num("x2"), y: try a.num("y2")) }
         let mods = try parseModifiers(a.opt("modifiers")?.split(separator: ",").map(String.init) ?? [])
         let flags = CGEventFlags(mods.map(\.flag))
         holdModifiers(mods, true)
@@ -248,6 +261,11 @@ let inputTests: [(String, () throws -> Void)] = [
         try check((try? keyTarget(Args(values: ["background": ["true"]]))) == nil && keyPid == nil, "refused before any key")
         try? run(Command(name: "t", summary: "", params: [], ax: false) { _ in keyPid = 1; throw Fail("x") }, Args(values: [:]))
         try check(keyPid == nil, "run() clears keyPid even on a throw")
+    }),
+    ("click modifiers and triple", {
+        let c = commands.first { $0.name == "click" }!, a = try parse(c, ["5", "6", "triple", "--modifiers", "cmd,shift"])
+        try check(a.opt("kind") == "triple" && a.opt("modifiers") == "cmd,shift", "click \(a.values)")
+        try check((try? parse(c, ["5", "6", "quad"])) == nil, "kind validated")
     }),
     ("typing chunks", {
         try check(typingChunks("a\tb\r\nc\n") == ["a", "\t", "b", "\n", "c", "\n"], "\(typingChunks("a\tb\r\nc\n"))")

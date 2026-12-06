@@ -58,7 +58,7 @@ names and parameters.
 |---|---|
 | Look | `see`, `dialogs`, `shot`, `ocr`, `find [--full]`, `tree`, `displays`, `window list`, `app list`, `menu --list`, `menubar list`, `dock list` |
 | Act on elements | `press`, `click --on/--query`, `set-value`, `action`, `menu`, `menubar click`, `dock click` |
-| Input | `click X Y`, `drag`, `scroll`, `move`, `key`, `type`, `paste`, `clipboard` |
+| Input | `click X Y` (right, double, triple, `--modifiers`, `--text` by OCR), `drag`/`scroll`/`move` by coordinates or `--app` element, `key`, `type`, `paste`, `clipboard` |
 | Apps and windows | `app launch/quit/activate/hide`, `window focus/move/resize/maximize/minimize/close` |
 | Wait | `wait APP QUERY [--gone] [--timeout S]` |
 | Several at once (MCP) | `batch`: steps in CLI words, run in order, stopping at the first failure or system prompt |

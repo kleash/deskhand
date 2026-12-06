@@ -202,9 +202,9 @@ func axPress(_ e: AXUIElement) throws {
     guard r == .success else { throw Fail("AXPress failed (\(r.rawValue)) on \(describe(e))") }
 }
 
-/// Clicks the center of the element's frame after bringing its app and window forward. Refuses when another app's
+/// The center of the element's frame after bringing its app and window forward. Refuses when another app's
 /// window still covers that point, so a click never lands somewhere unintended.
-func clickCenter(_ e: AXUIElement, _ kind: String) throws -> CGPoint {
+func centerPoint(_ e: AXUIElement) throws -> CGPoint {
     let win = element(e, kAXWindowAttribute)
     // The visible part: inside its nearest scroll area, else its window (not the toolbar); a scrolled text area's
     // frame runs far past both, even off screen.
@@ -228,17 +228,41 @@ func clickCenter(_ e: AXUIElement, _ kind: String) throws -> CGPoint {
     let wins = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
     let top = wins.first { w in
         let l = w[kCGWindowLayer as String] as? Int ?? -1
-        return ((0..<24).contains(l) || l == 101) && (w[kCGWindowAlpha as String] as? Double ?? 1) > 0
-            && (CGRect(dictionaryRepresentation: w[kCGWindowBounds as String] as! CFDictionary)?.contains(p) ?? false)
+        guard ((0..<24).contains(l) || l == 101) && (w[kCGWindowAlpha as String] as? Double ?? 1) > 0,
+              let r = CGRect(dictionaryRepresentation: w[kCGWindowBounds as String] as! CFDictionary), r.contains(p) else { return false }
+        // macOS 27 keeps a transparent display-sized Dock window at layer 20; only the Dock bar itself can cover something.
+        return !(w[kCGWindowOwnerName as String] as? String == "Dock" && r.width * r.height > 0.5 * (NSScreen.screens.map { $0.frame.width * $0.frame.height }.min() ?? 0))
     }
     let topPid = top?[kCGWindowOwnerPID as String] as? pid_t
     guard topPid == pid else {
         let other = topPid.flatMap { NSRunningApplication(processIdentifier: $0)?.localizedName } ?? "no window"
         throw Fail("not clicking: \(other) is on top at \(Int(p.x)),\(Int(p.y)), the center of \(describe(e)); bring its window forward or use press")
     }
-    clickAt(p, kind)
     return p
 }
+
+func clickCenter(_ e: AXUIElement, _ kind: String, _ mods: [Modifier] = []) throws -> CGPoint {
+    let p = try centerPoint(e)
+    clickAt(p, kind, mods)
+    return p
+}
+
+/// An element named by an ID from see/find, or else by query text (the first match).
+func specElement(_ app: String, _ spec: String) throws -> AXUIElement {
+    let isID = spec.range(of: #"^w\d+(/\d+)*~\w+$"#, options: .regularExpression) != nil
+    return try target(Args(values: ["app": [app], isID ? "on" : "q": [spec]]), query: "q").el
+}
+
+/// X Y, or the center of the element --on ID / --query Q of --app APP.
+func pointArg(_ a: Args, _ cmd: String) throws -> CGPoint {
+    if a.has("app") { return try centerPoint(try target(a, query: "query").el) }
+    guard let x = try a.optNum("x"), let y = try a.optNum("y") else { throw Fail("\(cmd): give X Y, or --app with --on ID or --query Q") }
+    return CGPoint(x: x, y: y)
+}
+let elementPointParams = [Param("app", optional: true, named: true, "app name, bundle ID or PID, to use an element's center instead of X Y"),
+                          Param("on", optional: true, named: true, "element ID from find, see or tree"),
+                          Param("query", optional: true, named: true, "text to look for, as in find, but a value must equal it"), roleParam,
+                          Param("n", .number, optional: true, named: true, "which match, 1-based (default 1)")]
 
 /// AXPress, or a click at the center when the element has no AXPress action. Returns what it did.
 func pressOrClick(_ e: AXUIElement) throws -> String {
@@ -393,19 +417,29 @@ let axCommands: [Command] = [
     },
     Command(name: "click", summary: "click at X Y, or the center of an element (--app with --on ID or --query Q)",
             params: [Param("x", .number, optional: true, "screen x in points"), Param("y", .number, optional: true, "screen y in points"),
-                     Param("kind", .choice(["left", "right", "double"]), optional: true, "default left; with --app, give it as --kind"),
+                     Param("kind", .choice(["left", "right", "double", "triple"]), optional: true, "default left; with --app, give it as --kind"),
+                     Param("modifiers", optional: true, named: true, "keys held during the click, comma-separated: cmd,shift,alt,ctrl (cmd-click, shift-click)"),
                      Param("app", optional: true, named: true, "app name, bundle ID or PID, to click an element"),
                      Param("on", optional: true, named: true, "element ID from find, see or tree"),
                      Param("query", optional: true, named: true, "text to look for, as in find, but a value must equal it"), roleParam,
+                     Param("text", optional: true, named: true, "click the Nth line of on-screen text containing this (OCR, for windows with no elements; needs --app)"),
                      Param("n", .number, optional: true, named: true, "which match, 1-based (default 1)")]) { a in
         let kind = a.opt("kind") ?? "left"
-        if a.has("app") {
+        let mods = try parseModifiers(a.opt("modifiers")?.split(separator: ",").map(String.init) ?? [])
+        if let text = a.opt("text") {
+            guard let name = a.opt("app") else { throw Fail("click --text: give --app APP") }
+            let n = Int(try a.optNum("n") ?? 1), lines = try ocrLines(Args(values: ["app": [name]]), "click", query: text)
+            guard n >= 1, n <= lines.count else { throw Fail("click --text: \(lines.count) line(s) contain \"\(text)\" in \(name)'s front window") }
+            let p = CGPoint(x: lines[n - 1].rect.midX, y: lines[n - 1].rect.midY)
+            clickAt(p, kind, mods)
+            out("clicked \(Int(p.x)),\(Int(p.y)) \"\(lines[n - 1].text)\"")
+        } else if a.has("app") {
             let t = try target(a, query: "query")
-            let p = try clickCenter(t.el, kind)
+            let p = try clickCenter(t.el, kind, mods)
             out("clicked \(Int(p.x)),\(Int(p.y)) [\(t.id)] " + describe(t.el))
         } else {
             guard let x = try a.optNum("x"), let y = try a.optNum("y") else { throw Fail("click: give X Y, or --app with --on ID or --query Q") }
-            clickAt(CGPoint(x: x, y: y), kind)
+            clickAt(CGPoint(x: x, y: y), kind, mods)
         }
     },
     Command(name: "action", summary: "perform an AX action (AXShowMenu, AXIncrement, AXRaise, AXConfirm…) on element ID; none lists them",
@@ -471,12 +505,14 @@ let axCommands: [Command] = [
         }
     },
     Command(name: "see", summary: "actionable elements of APP's front window as [id] role \"label\" @x,y wxh; --path also screenshots it",
-            params: [appParam, Param("path", optional: true, named: true, "PNG to write with the front window"),
+            params: [appParam, Param("window", .number, optional: true, named: true, "window index w<N> from window list (default: the front window)"),
+                     Param("path", optional: true, named: true, "PNG to write with the window"),
                      Param("annotate", .flag, "draw the element IDs onto the PNG")]) { a in
         let name = try a.str("app"), root = try appElement(name), ws = windows(root)
         guard !ws.isEmpty else { out(noWindow(name)); dialogHint().forEach(out); return }
         let front = element(root, kAXMainWindowAttribute) ?? element(root, kAXFocusedWindowAttribute)
-        let i = front.flatMap { f in ws.firstIndex { CFEqual($0, f) } } ?? 0
+        let i = try a.optNum("window").map(Int.init) ?? front.flatMap { f in ws.firstIndex { CFEqual($0, f) } } ?? 0
+        guard ws.indices.contains(i) else { throw Fail("see: \(name) has \(ws.count) window(s); no w\(i)") }
         let bounds = frame(ws[i])
         var boxes: [(label: String, rect: CGRect)] = []
         let complete = walk([("w\(i)", ws[i])]) { e, id, _ in
@@ -489,7 +525,7 @@ let axCommands: [Command] = [
         dialogHint(except: ws[i]).forEach(out)
         guard a.has("path") || a.flag("annotate") else { return }
         let path = URL(fileURLWithPath: a.opt("path") ?? NSTemporaryDirectory() + "deskhand-see.png").standardizedFileURL.path
-        let covers = try capture(to: path, windowOf: try app(name).processIdentifier)
+        let covers = try a.has("window") ? capture(to: path, region: bounds) : capture(to: path, windowOf: try app(name).processIdentifier) // shortcut: a chosen window is cropped from the screen, so anything over it shows
         if a.flag("annotate") { try annotate(path, origin: covers.origin, boxes: boxes) }
         out("image covers " + rect(covers) + ": pixel x,y is screen point x+\(Int(covers.minX)),y+\(Int(covers.minY))")
         outImage(path)

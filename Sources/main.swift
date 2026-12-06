@@ -5,7 +5,7 @@
 // app, not every terminal, needs Screen Recording.
 import AppKit
 
-let version = "0.2.0"
+let version = "0.3.0"
 
 struct Fail: Error { let message: String; init(_ m: String) { message = m } }
 func message(_ e: Error) -> String { (e as? Fail)?.message ?? "\(e)" }
@@ -147,9 +147,43 @@ func help() -> String {
 
 let axMessage = "deskhand: no Accessibility permission for the process running it (System Settings > Privacy & Security > Accessibility: turn on the terminal or agent app)"
 
+// One driver at a time: several agent sessions can share this Mac, and two of them moving the mouse corrupt both.
+// An acting command takes a lease (owner, time) in a shared file and waits while another session's is under 30 s old;
+// reads (see, find, shot...) never wait. shortcut: check-then-write is not atomic, so two claims in the same few ms can both
+// win; upgrade to flock if that ever bites. DESKHAND_NO_LOCK=1 turns it off.
+let leaseFile = NSTemporaryDirectory() + "deskhand-driver.lease", leaseSeconds = 30.0
+let sessionId = ProcessInfo.processInfo.environment["CLAUDE_CODE_BRIDGE_SESSION_ID"] ?? "pid\(getpid())"
+/// Seconds until the lease text ("owner\ntime") is free for `me`, 0 if it is already.
+func leaseWait(_ text: String?, me: String, now: Double) -> Double {
+    let f = text?.split(separator: "\n").map(String.init) ?? []
+    guard f.count == 2, f[0] != me, let t = Double(f[1]) else { return 0 }
+    return max(0, t + leaseSeconds - now)
+}
+func acting(_ c: Command, _ a: Args) -> Bool {
+    switch c.name {
+    case "press", "click", "key", "type", "paste", "drag", "scroll", "move", "action", "set-value": return true
+    case "menu": return a.opt("path") != nil && !a.flag("list")
+    case "app", "window", "menubar", "dock": return a.opt("action").map { $0 != "list" } ?? false
+    default: return false
+    }
+}
+func claimDriver() throws {
+    guard ProcessInfo.processInfo.environment["DESKHAND_NO_LOCK"] == nil else { return }
+    let deadline = Date().addingTimeInterval(10)
+    while true {
+        let text = try? String(contentsOfFile: leaseFile, encoding: .utf8), left = leaseWait(text, me: sessionId, now: Date().timeIntervalSince1970)
+        if left == 0 { try? "\(sessionId)\n\(Date().timeIntervalSince1970)".write(toFile: leaseFile, atomically: true, encoding: .utf8); return }
+        guard Date() < deadline else {
+            throw Fail("another deskhand session (\(text!.split(separator: "\n")[0])) is driving this Mac; its lease ends in \(Int(left)) s. Wait and retry, or work on something else meanwhile")
+        }
+        Thread.sleep(forTimeInterval: 0.5)
+    }
+}
+
 func run(_ c: Command, _ a: Args) throws {
     if c.ax && !AXIsProcessTrusted() { throw Fail(axMessage) }
     if c.ax && screenLocked() { throw Fail("screen is locked: deskhand can't act on or unlock it; someone must unlock the Mac") }
+    if acting(c, a) { try claimDriver() }
     defer { keyPid = nil } // a long-lived MCP server: --background must never outlive its command
     try c.run(a)
 }
@@ -169,6 +203,13 @@ let mainTests: [(String, () throws -> Void)] = [
         let type = commands.first { $0.name == "type" }!, t = try parse(type, ["--app", "TextEdit", "hi", "there"])
         try check(t.opt("app") == "TextEdit" && t.list("text") == ["hi", "there"], "type --app \(t.values)")
         try check(try parse(type, ["--", "--app", "x"]).values == ["text": ["--app", "x"]], "--app after -- is text")
+    }),
+    ("driver lease", {
+        try check(leaseWait(nil, me: "a", now: 100) == 0 && leaseWait("a\n95", me: "a", now: 100) == 0, "free / mine")
+        try check(leaseWait("b\n95", me: "a", now: 100) == 25 && leaseWait("b\n60", me: "a", now: 100) == 0, "other's, fresh / stale")
+        try check(leaseWait("garbage", me: "a", now: 100) == 0, "garbage is free")
+        let k = commands.first { $0.name == "key" }!, w = commands.first { $0.name == "window" }!
+        try check(acting(k, Args(values: [:])) && !acting(w, try parse(w, ["list", "X"])) && acting(w, try parse(w, ["close", "X"])), "acting")
     }),
     ("MCP waits capped at 60 s", {
         defer { mcpMode = false }
