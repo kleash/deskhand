@@ -47,7 +47,11 @@ func mcpArgs(_ c: Command, _ json: [String: Any]) throws -> Args {
     for (k, x) in json {
         guard let p = c.params.first(where: { $0.name == k }) else { throw Fail("\(c.name): unknown argument \(k)\n" + usage(c)) }
         if x is NSNull { continue }
-        if p.kind == .flag { if (x as? Bool) == true { v[k] = ["true"] }; continue }
+        if p.kind == .flag {
+            guard let b = x as? Bool else { throw Fail("\(c.name) \(k): boolean expected") }
+            if b { v[k] = ["true"] }
+            continue
+        }
         v[k] = (x as? [Any])?.map(string) ?? [string(x)]
     }
     return Args(values: v)
@@ -134,10 +138,15 @@ func runBatch(_ json: [String: Any]) throws -> Bool {
 let mcpInstructions = """
 deskhand drives this Mac's GUI. Look with see APP (text) before shot; act on elements (press APP "Label", or --on ID) \
 rather than coordinates; a screenshot pixel is a screen point. Send a known sequence as one batch call ending in see or \
-shot; keyboard steps take --app APP (--background leaves focus alone). Popups: the hint at the end of see and wait carries the buttons and IDs; dialogs \
+shot; keyboard steps take --app APP. When the person may be using the Mac, use background=true (--background in batch) \
+on press, click, move, scroll, drag, key and type. Target one app with --app and verify with see or shot --app. \
+Prefer press and set-value. Never retry with foreground input without the person's agreement. Popups: the hint at the end of see and wait carries the buttons and IDs; dialogs \
 lists them. Never answer password or Touch ID prompts or sign in; for prompts unrelated to the task press Don't Allow \
 or Not Now; ask before deleting, paying or sending. The full unattended and safety rules are in the deskhand skill. \
-Load batch, see, press and shot together in one tool search.
+For iPhone Mirroring and canvases, prefer flow for a short background sequence in one window. Use phone=true for \
+the 624x1304 portrait grid in iPhone Mirroring. Flow taps and OCR use the flow image's own coordinates. \
+For a moving color use track: to preview, then intercept: for one authorized tap. Verify with wait:TEXT, gone:TEXT \
+or shot:FILE before continuing. Load flow, batch, see, press and shot together.
 """
 
 func mcpCall(_ params: [String: Any]) -> [String: Any] {
@@ -147,8 +156,7 @@ func mcpCall(_ params: [String: Any]) -> [String: Any] {
         var ok = true
         if name == "batch" { ok = try runBatch(params["arguments"] as? [String: Any] ?? [:]) } else {
             guard let c = mcpTools.first(where: { toolName($0) == name }) else { throw Fail("unknown tool \(name)") }
-            let a = try mcpArgs(c, params["arguments"] as? [String: Any] ?? [:])
-            try validate(c, a)
+            let a = try validated(c, mcpArgs(c, params["arguments"] as? [String: Any] ?? [:]))
             try run(c, a)
         }
         let result: [String: Any] = ["content": [["type": "text", "text": outText.isEmpty ? "ok" : outText.joined(separator: "\n")]] + outImages]
@@ -165,7 +173,7 @@ func mcpHandle(_ method: String, _ params: [String: Any]) -> [String: Any]? {
         let asked = params["protocolVersion"] as? String ?? ""
         return ["protocolVersion": mcpVersions.contains(asked) ? asked : mcpVersions[0],
                 "capabilities": ["tools": [String: Any]()], "serverInfo": ["name": "deskhand", "version": version],
-                "instructions": mcpInstructions]
+                "instructions": mcpInstructions + (backgroundOnly ? "\nBackground mode enforced. Use --app for all input. Paste, menu selection, Dock, status item clicks, app/window changes and AXRaise are unavailable." : "")]
     case "ping": return [:]
     case "tools/list": return ["tools": mcpTools.map(toolDefinition) + [batchTool]]
     case "tools/call": return mcpCall(params)

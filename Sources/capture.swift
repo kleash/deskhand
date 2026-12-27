@@ -201,9 +201,13 @@ func ocrLines(_ a: Args, _ cmd: String, query: String?) throws -> [(text: String
     defer { try? FileManager.default.removeItem(atPath: path) }
     // Full resolution: small UI text is misread on the points-scaled image.
     let covers = try capture(to: path, display: t.display, windowOf: t.windowOf, region: t.region, full: true)
+    return try recognizeLines(VNImageRequestHandler(url: URL(fileURLWithPath: path)), in: covers, query: query)
+}
+
+func recognizeLines(_ handler: VNImageRequestHandler, in covers: CGRect, query: String? = nil) throws -> [(text: String, rect: CGRect)] {
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
-    try VNImageRequestHandler(url: URL(fileURLWithPath: path)).perform([request])
+    try handler.perform([request])
     let q = query.flatMap { $0.isEmpty ? nil : $0 } // "" means every line (Foundation's contains("") is false)
     return (request.results ?? []).compactMap { o -> (text: String, rect: CGRect)? in
         guard let c = o.topCandidates(1).first, c.confidence >= 0.3, q.map({ c.string.localizedCaseInsensitiveContains($0) }) ?? true else { return nil }

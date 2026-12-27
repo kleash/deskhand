@@ -202,9 +202,9 @@ func axPress(_ e: AXUIElement) throws {
     guard r == .success else { throw Fail("AXPress failed (\(r.rawValue)) on \(describe(e))") }
 }
 
-/// The center of the element's frame after bringing its app and window forward. Refuses when another app's
-/// window still covers that point, so a click never lands somewhere unintended.
-func centerPoint(_ e: AXUIElement) throws -> CGPoint {
+/// Foreground input raises the window and checks for occlusion. A background event can pass through
+/// covering windows, but the element must belong to the window receiving it.
+func centerPoint(_ e: AXUIElement, _ background: BackgroundWindow? = nil) throws -> CGPoint {
     let win = element(e, kAXWindowAttribute)
     // The visible part: inside its nearest scroll area, else its window (not the toolbar); a scrolled text area's
     // frame runs far past both, even off screen.
@@ -217,12 +217,13 @@ func centerPoint(_ e: AXUIElement) throws -> CGPoint {
     guard let f = frame(e).map({ ef in clip.flatMap(frame).map(ef.intersection) ?? ef }), f.width > 0, f.height > 0 else {
         throw Fail("no frame to click on \(describe(e))")
     }
+    let p = CGPoint(x: f.midX, y: f.midY)
+    if let background { try background.checkElement(e); return p }
     var pid: pid_t = 0
     AXUIElementGetPid(e, &pid)
     if let a = NSRunningApplication(processIdentifier: pid), !a.isActive { a.activate(options: []) }
     if let win { AXUIElementPerformAction(win, kAXRaiseAction as CFString) }
     usleep(200_000)
-    let p = CGPoint(x: f.midX, y: f.midY)
     // The front window under the point below the main menu level (floating panels and system prompts count), or an
     // open pop-up menu (layer 101); AX hit-testing is unreliable here (it fails for some apps).
     let wins = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
@@ -241,9 +242,9 @@ func centerPoint(_ e: AXUIElement) throws -> CGPoint {
     return p
 }
 
-func clickCenter(_ e: AXUIElement, _ kind: String, _ mods: [Modifier] = []) throws -> CGPoint {
-    let p = try centerPoint(e)
-    clickAt(p, kind, mods)
+func clickCenter(_ e: AXUIElement, _ kind: String, _ mods: [Modifier] = [], _ bg: BackgroundWindow? = nil) throws -> CGPoint {
+    let p = try centerPoint(e, bg)
+    try clickAt(p, kind, mods, background: bg)
     return p
 }
 
@@ -254,19 +255,21 @@ func specElement(_ app: String, _ spec: String) throws -> AXUIElement {
 }
 
 /// X Y, or the center of the element --on ID / --query Q of --app APP.
-func pointArg(_ a: Args, _ cmd: String) throws -> CGPoint {
-    if a.has("app") { return try centerPoint(try target(a, query: "query").el) }
+func pointArg(_ a: Args, _ cmd: String, _ bg: BackgroundWindow?) throws -> CGPoint {
+    if a.has("app"), bg == nil || a.has("on") || a.has("query") { return try centerPoint(target(a, query: "query").el, bg) }
+    if let bg, cmd == "scroll", !a.has("x"), !a.has("y") { return CGPoint(x: bg.bounds.midX, y: bg.bounds.midY) }
     guard let x = try a.optNum("x"), let y = try a.optNum("y") else { throw Fail("\(cmd): give X Y, or --app with --on ID or --query Q") }
     return CGPoint(x: x, y: y)
 }
-let elementPointParams = [Param("app", optional: true, named: true, "app name, bundle ID or PID, to use an element's center instead of X Y"),
+let elementPointParams = [mouseBackground, Param("app", optional: true, named: true, "app name, bundle ID or PID for elements or background coordinates"),
                           Param("on", optional: true, named: true, "element ID from find, see or tree"),
                           Param("query", optional: true, named: true, "text to look for, as in find, but a value must equal it"), roleParam,
                           Param("n", .number, optional: true, named: true, "which match, 1-based (default 1)")]
 
 /// AXPress, or a click at the center when the element has no AXPress action. Returns what it did.
-func pressOrClick(_ e: AXUIElement) throws -> String {
+func pressOrClick(_ e: AXUIElement, background: Bool = false) throws -> String {
     if actions(e).contains(kAXPressAction) { try axPress(e); return "pressed" }
+    guard !background else { throw Fail("no AXPress action. Use click --app APP --background --on ID for a window-only click") }
     let p = try clickCenter(e, "left")
     return "clicked \(Int(p.x)),\(Int(p.y))"
 }
@@ -408,22 +411,20 @@ let axCommands: [Command] = [
         if hits.isEmpty { out(windows(try appElement(try a.str("app"))).isEmpty ? noWindow(try a.str("app")) : "no match") }
         if !complete { out("… " + cutShort) }
     },
-    Command(name: "press", summary: "AXPress an element by QUERY or --on ID (clicks its center when it has no AXPress)",
-            params: [appParam, Param("query", optional: true, "text to look for, as in find, but a value must equal it"),
+    Command(name: "press", summary: "AXPress an element by QUERY or --on ID (foreground mode can fall back to a real click)",
+            params: [appParam, Param("background", .flag, "require AXPress, never fall back to the real mouse"), Param("query", optional: true, "text to look for, as in find, but a value must equal it"),
                      Param("on", optional: true, named: true, "element ID from find, see or tree"), roleParam,
                      Param("n", .number, optional: true, named: true, "which match, 1-based (default 1)")]) { a in
         let t = try target(a, query: "query"), before = describe(t.el) // pressing may close its window
-        out(try pressOrClick(t.el) + " [\(t.id)] " + before)
+        out(try pressOrClick(t.el, background: a.flag("background")) + " [\(t.id)] " + before)
     },
     Command(name: "click", summary: "click at X Y, or the center of an element (--app with --on ID or --query Q)",
             params: [Param("x", .number, optional: true, "screen x in points"), Param("y", .number, optional: true, "screen y in points"),
                      Param("kind", .choice(["left", "right", "double", "triple"]), optional: true, "default left; with --app, give it as --kind"),
                      Param("modifiers", optional: true, named: true, "keys held during the click, comma-separated: cmd,shift,alt,ctrl (cmd-click, shift-click)"),
-                     Param("app", optional: true, named: true, "app name, bundle ID or PID, to click an element"),
-                     Param("on", optional: true, named: true, "element ID from find, see or tree"),
-                     Param("query", optional: true, named: true, "text to look for, as in find, but a value must equal it"), roleParam,
-                     Param("text", optional: true, named: true, "click the Nth line of on-screen text containing this (OCR, for windows with no elements; needs --app)"),
-                     Param("n", .number, optional: true, named: true, "which match, 1-based (default 1)")]) { a in
+                     Param("text", optional: true, named: true, "click the Nth line of on-screen text containing this (OCR, for windows with no elements; needs --app)")] + elementPointParams) { a in
+        let bg = try BackgroundWindow(a)
+        let verb = bg == nil ? "clicked" : "sent background click to"
         let kind = a.opt("kind") ?? "left"
         let mods = try parseModifiers(a.opt("modifiers")?.split(separator: ",").map(String.init) ?? [])
         if let text = a.opt("text") {
@@ -431,15 +432,14 @@ let axCommands: [Command] = [
             let n = Int(try a.optNum("n") ?? 1), lines = try ocrLines(Args(values: ["app": [name]]), "click", query: text)
             guard n >= 1, n <= lines.count else { throw Fail("click --text: \(lines.count) line(s) contain \"\(text)\" in \(name)'s front window") }
             let p = CGPoint(x: lines[n - 1].rect.midX, y: lines[n - 1].rect.midY)
-            clickAt(p, kind, mods)
-            out("clicked \(Int(p.x)),\(Int(p.y)) \"\(lines[n - 1].text)\"")
-        } else if a.has("app") {
+            try clickAt(p, kind, mods, background: bg)
+            out("\(verb) \(Int(p.x)),\(Int(p.y)) \"\(lines[n - 1].text)\"")
+        } else if a.has("app"), bg == nil || a.has("on") || a.has("query") {
             let t = try target(a, query: "query")
-            let p = try clickCenter(t.el, kind, mods)
-            out("clicked \(Int(p.x)),\(Int(p.y)) [\(t.id)] " + describe(t.el))
+            let p = try clickCenter(t.el, kind, mods, bg)
+            out("\(verb) \(Int(p.x)),\(Int(p.y)) [\(t.id)] " + describe(t.el))
         } else {
-            guard let x = try a.optNum("x"), let y = try a.optNum("y") else { throw Fail("click: give X Y, or --app with --on ID or --query Q") }
-            clickAt(CGPoint(x: x, y: y), kind, mods)
+            try clickAt(pointArg(a, "click", bg), kind, mods, background: bg)
         }
     },
     Command(name: "action", summary: "perform an AX action (AXShowMenu, AXIncrement, AXRaise, AXConfirm…) on element ID; none lists them",

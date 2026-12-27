@@ -5,7 +5,7 @@
 // app, not every terminal, needs Screen Recording.
 import AppKit
 
-let version = "0.3.0"
+let version = "0.4.0"
 
 struct Fail: Error { let message: String; init(_ m: String) { message = m } }
 func message(_ e: Error) -> String { (e as? Fail)?.message ?? "\(e)" }
@@ -47,6 +47,8 @@ struct Args {
     func list(_ n: String) -> [String] { values[n] ?? [] }
 }
 
+var backgroundOnly = ProcessInfo.processInfo.environment["DESKHAND_BACKGROUND"] == "1"
+
 // Output: printed by the CLI, collected (text and image paths) by the MCP server.
 var mcpMode = false
 var outText: [String] = []
@@ -71,10 +73,10 @@ func waitLimit(_ asked: Double) -> (seconds: Double, note: String) {
     return mcpMode && asked > cap ? (cap, "; MCP waits stop at 60 s, in a batch at its 90 s limit (wait again, or run \"deskhand wait\" in a background shell)") : (asked, "")
 }
 
-let commands: [Command] = axCommands + inputCommands + appCommands + captureCommands
+let commands: [Command] = axCommands + inputCommands + appCommands + captureCommands + [flowCommand]
 
 /// Shared by the CLI parser and the MCP server: required params present, numbers parse, choices valid.
-func validate(_ c: Command, _ a: Args) throws {
+func validated(_ c: Command, _ a: Args) throws -> Args {
     for p in c.params {
         guard let vs = a.values[p.name] else {
             if !p.optional { throw Fail("\(c.name): missing \(p.name)\n" + usage(c)) }
@@ -86,6 +88,7 @@ func validate(_ c: Command, _ a: Args) throws {
         default: break
         }
     }
+    return try backgroundArgs(c, a, required: backgroundOnly)
 }
 
 func parse(_ c: Command, _ argv: [String]) throws -> Args {
@@ -110,9 +113,7 @@ func parse(_ c: Command, _ argv: [String]) throws -> Args {
         }
         i += 1
     }
-    let a = Args(values: v)
-    try validate(c, a)
-    return a
+    return try validated(c, Args(values: v))
 }
 
 func usage(_ c: Command) -> String {
@@ -136,11 +137,12 @@ func help() -> String {
         return u.count < 52 ? u.padding(toLength: 52, withPad: " ", startingAt: 0) + c.summary : u + "\n" + String(repeating: " ", count: 52) + c.summary
     }
     return """
-    deskhand \(version): drive this Mac's GUI. Points are global screen points, top-left origin (a screenshot pixel is a point).
+    deskhand \(version): drive this Mac's GUI. Points are global screen points, top-left origin. Flow uses its own screenshot pixels.
     Element IDs (like w0/3/1~a3f9: a path plus a fingerprint) come from see, find and tree.
 
     \(lines.joined(separator: "\n"))
-    deskhand mcp                                        serve the same commands over MCP (stdio)
+    deskhand mcp [--background]                         serve over MCP (stdio), optionally restrict to background input
+    DESKHAND_BACKGROUND=1                               enforce background mode for CLI or MCP
     deskhand help CMD                                   one command's parameters
     """
 }
@@ -162,6 +164,7 @@ func leaseWait(_ text: String?, me: String, now: Double) -> Double {
 func acting(_ c: Command, _ a: Args) -> Bool {
     switch c.name {
     case "press", "click", "key", "type", "paste", "drag", "scroll", "move", "action", "set-value": return true
+    case "flow": return a.list("steps").contains { flowSendsInput($0) }
     case "menu": return a.opt("path") != nil && !a.flag("list")
     case "app", "window", "menubar", "dock": return a.opt("action").map { $0 != "list" } ?? false
     default: return false
@@ -231,9 +234,13 @@ case nil, "help", "--help", "-h":
         for p in c.params { print("  \(p.name): \(p.help)") }
     } else { print(help()) }
 case "--version", "version": print(version)
-case "mcp": serveMCP()
+case "mcp":
+    if argv.dropFirst() == ["--background"] { backgroundOnly = true }
+    else if argv.count > 1 { FileHandle.standardError.write(Data("usage: deskhand mcp [--background]\n".utf8)); exit(2) }
+    serveMCP()
 case "selftest":
-    let tests: [(String, () throws -> Void)] = mainTests + axTests + inputTests + appTests + captureTests + mcpTests
+    backgroundOnly = false
+    let tests: [(String, () throws -> Void)] = mainTests + axTests + backgroundTests + inputTests + appTests + captureTests + flowTests + motionTests + mcpTests
     for (name, t) in tests {
         do { try t() } catch { FileHandle.standardError.write((name + ": " + message(error) + "\n").data(using: .utf8)!); exit(1) }
     }

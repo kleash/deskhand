@@ -1,30 +1,28 @@
-// Input: synthetic mouse, keyboard and text events posted to the HID event tap (they go to whatever is under the
-// pointer or in front, exactly like a person's).
+// Foreground input uses the shared HID stream. Background input goes directly to the requested process.
 import AppKit
 
-/// Set only while key, type or paste --background runs (run() clears it): their keys go to that process alone.
+/// Set only while key or type --background runs (run() clears it).
 var keyPid: pid_t?
 func post(_ e: CGEvent?) { if let keyPid { e?.postToPid(keyPid) } else { e?.post(tap: .cghidEventTap) }; usleep(15_000) }
 
-func mouse(_ type: CGEventType, _ p: CGPoint, _ button: CGMouseButton = .left, clicks: Int64 = 1, flags: CGEventFlags = []) {
+func mouse(_ type: CGEventType, _ p: CGPoint, _ button: CGMouseButton = .left, clicks: Int64 = 1, flags: CGEventFlags = [], background: BackgroundWindow?) throws {
+    if let background { return try background.post(type, at: p, clicks: clicks, flags: flags) }
     let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: p, mouseButton: button)
     e?.setIntegerValueField(.mouseEventClickState, value: clicks)
     if !flags.isEmpty { e?.flags = flags }
     post(e)
 }
 
-/// kind: left, right, double or triple; mods are held through the click (cmd-click, shift-click).
-func clickAt(_ p: CGPoint, _ kind: String, _ mods: [Modifier] = []) {
+/// Background gestures carry modifiers on the events only. Holding a real modifier would also affect the user.
+func clickAt(_ p: CGPoint, _ kind: String, _ mods: [Modifier] = [], background: BackgroundWindow? = nil) throws {
     let f = CGEventFlags(mods.map(\.flag))
-    holdModifiers(mods, true)
-    defer { holdModifiers(mods, false) }
-    mouse(.mouseMoved, p, flags: f)
-    switch kind {
-    case "right": mouse(.rightMouseDown, p, .right, flags: f); mouse(.rightMouseUp, p, .right, flags: f)
-    default:
-        for n in 1...(kind == "triple" ? 3 : kind == "double" ? 2 : 1) {
-            mouse(.leftMouseDown, p, clicks: Int64(n), flags: f); mouse(.leftMouseUp, p, clicks: Int64(n), flags: f)
-        }
+    if background == nil { holdModifiers(mods, true) }
+    defer { if background == nil { holdModifiers(mods, false) } }
+    try mouse(.mouseMoved, p, flags: f, background: background)
+    let right = kind == "right", button: CGMouseButton = right ? .right : .left
+    for n in 1...(kind == "triple" ? 3 : kind == "double" ? 2 : 1) {
+        try mouse(right ? .rightMouseDown : .leftMouseDown, p, button, clicks: Int64(n), flags: f, background: background)
+        try mouse(right ? .rightMouseUp : .leftMouseUp, p, button, clicks: Int64(n), flags: f, background: background)
     }
 }
 
@@ -67,7 +65,9 @@ func parseCombo(_ combo: String) throws -> (key: CGKeyCode, mods: [Modifier]) {
 
 // Modifiers go down and up as real key events (apps that read the live modifier state need them). No .maskNonCoalesced:
 // with it, a modifier key-up leaves the HID state stuck on that modifier.
-let keySource = CGEventSource(stateID: .hidSystemState)
+let hidKeySource = CGEventSource(stateID: .hidSystemState)
+let backgroundKeySource = CGEventSource(stateID: .privateState)
+var keySource: CGEventSource? { keyPid == nil ? hidKeySource : backgroundKeySource }
 func postKey(_ code: CGKeyCode, _ down: Bool, _ flags: CGEventFlags) {
     let e = CGEvent(keyboardEventSource: keySource, virtualKey: code, keyDown: down)
     e?.flags = flags
@@ -155,6 +155,30 @@ func keyTarget(_ a: Args) throws {
     keyPid = try app(name).processIdentifier
 }
 
+func dragAt(_ p: CGPoint, _ q: CGPoint, _ mods: [Modifier], background bg: BackgroundWindow?) throws {
+    let flags = CGEventFlags(mods.map(\.flag))
+    if let bg, !bg.bounds.contains(q) { throw Fail("background: drag must end inside the same window") }
+    if bg == nil { holdModifiers(mods, true) }
+    defer { if bg == nil { holdModifiers(mods, false) } }
+    try mouse(.mouseMoved, p, background: bg)
+    try mouse(.leftMouseDown, p, flags: flags, background: bg)
+    var last = p
+    do {
+        for i in 1...20 {
+            let t = Double(i) / 20
+            let next = CGPoint(x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t)
+            try mouse(.leftMouseDragged, next, flags: flags, background: bg)
+            last = next
+            usleep(20_000)
+        }
+    } catch {
+        try? mouse(.leftMouseUp, last, flags: flags, background: bg)
+        throw error
+    }
+    usleep(300_000)
+    try mouse(.leftMouseUp, q, flags: flags, background: bg)
+}
+
 let inputCommands: [Command] = [
     Command(name: "key", summary: "press key combos in turn: cmd+n, cmd+shift+period, return, esc, tab, down, f5",
             params: [Param("combo", .rest, "one or more combos: modifiers (cmd, shift, alt, ctrl, fn) and a key joined by +, e.g. cmd+shift+z, return, pgdown, f12, kp5"),
@@ -204,38 +228,38 @@ let inputCommands: [Command] = [
     },
     Command(name: "move", summary: "move the pointer to screen point X Y, or to an element's center (hover)",
             params: [Param("x", .number, optional: true, "screen x in points"), Param("y", .number, optional: true, "screen y in points")] + elementPointParams) { a in
-        mouse(.mouseMoved, try pointArg(a, "move"))
+        let bg = try BackgroundWindow(a)
+        try mouse(.mouseMoved, pointArg(a, "move", bg), background: bg)
     },
     Command(name: "scroll", summary: "scroll by DY lines (negative = down) and --dx columns (negative = right), optionally at X Y or over an element",
             params: [Param("dy", .number, "lines; negative scrolls down"), Param("x", .number, optional: true, "screen x"),
                      Param("y", .number, optional: true, "screen y"),
                      Param("dx", .number, optional: true, named: true, "horizontal lines; negative scrolls right")] + elementPointParams) { a in
-        if a.has("app") || (a.has("x") && a.has("y")) { mouse(.mouseMoved, try pointArg(a, "scroll")) }
-        post(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: Int32(try a.num("dy")),
-                     wheel2: Int32(try a.optNum("dx") ?? 0), wheel3: 0))
+        let bg = try BackgroundWindow(a)
+        if bg == nil, a.has("app") || (a.has("x") && a.has("y")) {
+            try mouse(.mouseMoved, pointArg(a, "scroll", nil), background: nil)
+        }
+        guard let wheel = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: Int32(try a.num("dy")),
+                                  wheel2: Int32(try a.optNum("dx") ?? 0), wheel3: 0) else { throw Fail("could not create a scroll event") }
+        if let bg {
+            try bg.post(.scrollWheel, at: pointArg(a, "scroll", bg), clicks: 0, wheel: wheel)
+        } else { post(wheel) }
     },
     Command(name: "drag", summary: "press at X1 Y1, move, release at X2 Y2 (or --app APP --from ELEMENT --to ELEMENT), optionally holding --modifiers",
             params: [Param("x1", .number, optional: true, "from x"), Param("y1", .number, optional: true, "from y"),
                      Param("x2", .number, optional: true, "to x"), Param("y2", .number, optional: true, "to y"),
-                     Param("app", optional: true, named: true, "app name, bundle ID or PID, to drag between elements"),
+                     Param("app", optional: true, named: true, "app name, bundle ID or PID for element drags or background coordinates"),
                      Param("from", optional: true, named: true, "element ID or query text to press on (with --app)"),
-                     Param("to", optional: true, named: true, "element ID or query text to release on (with --app)"),
+                     Param("to", optional: true, named: true, "element ID or query text to release on (with --app)"), mouseBackground,
                      Param("modifiers", optional: true, named: true, "keys held during the drag, comma-separated: cmd,shift,alt,ctrl")]) { a in
+        let bg = try BackgroundWindow(a)
         let p, q: CGPoint
-        if let name = a.opt("app") {
+        if let name = a.opt("app"), bg == nil || a.has("from") || a.has("to") {
             guard let f = a.opt("from"), let t = a.opt("to") else { throw Fail("drag: --app needs --from and --to") }
-            p = try centerPoint(try specElement(name, f)); q = try centerPoint(try specElement(name, t))
+            p = try centerPoint(specElement(name, f), bg); q = try centerPoint(specElement(name, t), bg)
         } else { p = CGPoint(x: try a.num("x1"), y: try a.num("y1")); q = CGPoint(x: try a.num("x2"), y: try a.num("y2")) }
         let mods = try parseModifiers(a.opt("modifiers")?.split(separator: ",").map(String.init) ?? [])
-        let flags = CGEventFlags(mods.map(\.flag))
-        holdModifiers(mods, true)
-        defer { holdModifiers(mods, false) }
-        mouse(.mouseMoved, p); mouse(.leftMouseDown, p, flags: flags)
-        for i in 1...20 {
-            let t = Double(i) / 20
-            mouse(.leftMouseDragged, CGPoint(x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t), flags: flags); usleep(20_000)
-        }
-        usleep(300_000); mouse(.leftMouseUp, q, flags: flags)
+        try dragAt(p, q, mods, background: bg)
     },
 ]
 

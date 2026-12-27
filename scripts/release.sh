@@ -56,15 +56,18 @@ if $notarize; then
     spctl --assess --type execute --verbose=4 "$app"
 fi
 
-mkdir -p "$stage"
+mkdir -p "$stage"/{bin,.claude-plugin,skills/deskhand}
 ditto "$app" "$stage/Deskhand.app"
-cp -R packaging/. "$stage"
-cp -R skills LICENSE README.md "$stage"
+# Only ship the published plugin files. Keep local settings and test artifacts out.
+cp packaging/bin/deskhand "$stage/bin/"
+cp packaging/.claude-plugin/plugin.json "$stage/.claude-plugin/"
+cp packaging/.mcp.json packaging/gemini-extension.json LICENSE README.md "$stage/"
+cp skills/deskhand/SKILL.md "$stage/skills/deskhand/"
 sed -i '' "s/@VERSION@/$version/" "$stage/.claude-plugin/plugin.json" "$stage/gemini-extension.json"
 
-# No AppleDouble (._*) entries: an extractor other than Apple's would write them into the app and break its seal.
-ditto -c -k --norsrc --noextattr --noqtn --noacl "$stage" "$zip"
-COPYFILE_DISABLE=1 tar -czf "$tgz" -C "$stage" .
+# Exclude extra attributes and local account names and IDs from the public archives.
+(cd "$stage" && COPYFILE_DISABLE=1 /usr/bin/zip -X -q -r "../${zip##*/}" .)
+COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname wheel -czf "$tgz" -C "$stage" .
 (cd dist && shasum -a 256 "$(basename "$zip")" "$(basename "$tgz")" > SHA256SUMS)
 sha=$(shasum -a 256 "$zip" | cut -d' ' -f1)
 sed -i '' -e "s|\"url\": \"[^\"]*\"|\"url\": \"$url\"|" -e "s|\"sha256\": \"[^\"]*\"|\"sha256\": \"$sha\"|" \
